@@ -168,6 +168,19 @@ The everyday safety net, and the tier to extend first.
   someone's browser.
 - `test_registry_and_config.py` — registry integrity, legacy aliases, and the
   config metadata both front ends are generated from.
+- `test_processor_golden.py` — the sbatch child scripts and bash managers that
+  ISCE2_S1, ISCE3_Burst and the shared builder generate, compared byte for byte
+  with `golden/*.txt`, plus the ISCE2 group manager run against fake
+  `sbatch`/`squeue`/`sacct`. This is what lets HPC code be refactored without a
+  cluster: unchanged text means unchanged behaviour. After an *intended*
+  change, regenerate with
+  `INSARHUB_UPDATE_GOLDEN=1 pytest test/tier2_basic/test_processor_golden.py`
+  and review the `golden/` diff like code.
+- `test_processor_runtime.py` — the background executor every local processor
+  shares (`processor/_runtime.py`): a real fork, output in `executor.log`,
+  failures logged, no fork inside a container, `cancel()` by PID and by
+  `scancel`. Processors are built by `test/_processors.py`, which stubs only
+  the backend lookups in their constructors.
 
 Tier 2 must stay hermetic. No network, no backends, no writes outside
 `tmp_path`. The root `conftest.py` enforces the last one by `chdir`-ing every
@@ -194,6 +207,43 @@ underdetermined network, so the run would pass without testing anything.
 
 A workflow whose backend or credentials are missing **skips with the reason**,
 because almost no machine has ISCE2 *and* GMTSAR *and* ISCE3 at once.
+
+To run every workflow on real data as SLURM batch jobs, each in its own
+backend env, use `scripts/slurm_e2e/` (see its README).
+
+### On a SLURM cluster (`-m "e2e and slurm"`)
+
+The runs above are all local. `test_e2e_slurm.py` runs the same stacks with
+`--hpc-mode`, which is the only coverage of generated sbatch scripts, manager
+chains, deferred ISCE3 stages, analyzer jobs, cancel and retry:
+
+| Test | What runs on SLURM |
+|---|---|
+| `isce2_full_workflow` | dry run, chained step/group managers, MintPy job |
+| `isce2_cancel_then_retry` | cancel while children are being submitted → queue empty; retry → finishes |
+| `gmtsar_pairs_full_workflow` | one manager fanning out every pair, MintPy job |
+| `gmtsar_stack_full_workflow` | chained stage managers (align → … → merge), MintPy job |
+| `gmtsar_stack_cancel` | cancel mid-stage → queue empty |
+| `isce3_burst_full_workflow` | phase managers, deferred stages resubmitted, dolphin job |
+| `isce3_nisar_full_workflow` | as above for NISAR GSLC |
+| `isce3_burst_cancel` | cancel mid-stage → queue empty |
+| `full_workflow_on_slurm_via_gui[...]` | the same five workflows through the GUI's routes with `hpc_mode`: the sbatch-options review stop, SLURM managers, ISCE3 resubmission, the analysis as one SLURM job |
+
+Run it on a login node, from an environment that also exists on the compute
+nodes (children re-enter through the same interpreter), with
+`INSARHUB_E2E_DIR` on a filesystem the compute nodes share:
+
+```bash
+INSARHUB_E2E_DIR=/shared/scratch/$USER/insarhub-e2e \
+INSARHUB_SLURM_PARTITION=compute INSARHUB_SLURM_ACCOUNT=myproj \
+    pytest -m "e2e and slurm" -k isce2 -v
+```
+
+Partition, account, QOS, a manager partition, extra sbatch options, `--worker`
+and timeouts all come from `INSARHUB_SLURM_*` variables, listed at the top of
+`tier3_e2e/_slurm.py`. Without `sbatch` on `PATH`, or without
+`INSARHUB_E2E_DIR`, every test skips and says which. The driver's own polling
+logic is checked without a cluster in `tier2_basic/test_slurm_e2e_driver.py`.
 
 ## Tier 4 — regressions
 

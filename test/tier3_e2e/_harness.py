@@ -153,6 +153,57 @@ def wait_for(predicate, timeout: int, interval: int = 30, what: str = "condition
     raise TimeoutError(f"timed out after {timeout}s waiting for {what}")
 
 
+def processor_statuses(processor: str, workdir: Path, hpc_mode: bool = False) -> dict[str, str]:
+    """``{step/stage/pair: status}`` exactly as ``insarhub processor ... refresh`` sees it.
+
+    Loaded through the same reload path the CLI's refresh/watch/cancel use.
+    Empty until the processor has written its jobs file.
+    """
+    import contextlib
+    import io
+
+    from insarhub.utils.local_processor_reload import (
+        _find_jobs_file, _jobs_glob, _load_local_processor,
+    )
+
+    pattern, subdir = _jobs_glob(processor)
+    jobs_path = _find_jobs_file(Path(workdir), pattern=pattern, subdir=subdir)
+    if jobs_path is None:
+        return {}
+    with contextlib.redirect_stdout(io.StringIO()):
+        proc = _load_local_processor(processor, Path(workdir), jobs_path, hpc_mode=hpc_mode)
+        jobs = proc.refresh() or proc.jobs
+    implemented = getattr(proc, "_IMPLEMENTED", None)   # ISCE3: skip stages it lists but never runs
+    return {k: (v.get("status") if isinstance(v, dict) else str(v))
+            for k, v in jobs.items()
+            if implemented is None or k in implemented}
+
+
+def wait_for_local_processor(processor: str, workdir: Path, timeout: int,
+                             interval: int = 60) -> dict[str, str]:
+    """Block until every stage has SUCCEEDED; raise on FAILED or timeout.
+
+    `watch` cannot be relied on for this: it loops until done for ISCE2_S1 and
+    GMTSAR_S1 but returns after a single refresh for ISCE3_Burst/ISCE3_NISAR
+    ("this only reports state; call it repeatedly"). The analyzer would then
+    start against a half-processed stack and fail with a missing-input error
+    that blames the analyzer.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        statuses = processor_statuses(processor, workdir)
+        failed = sorted(k for k, v in statuses.items() if v == "FAILED")
+        if failed:
+            log = Path(workdir) / "executor.log"
+            tail = log.read_text(errors="replace")[-4000:] if log.exists() else ""
+            raise AssertionError(f"{processor}: FAILED {failed}\n{statuses}\n{tail}")
+        if statuses and all(v == "SUCCEEDED" for v in statuses.values()):
+            return statuses
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{processor}: not finished after {timeout}s: {statuses}")
+        time.sleep(interval)
+
+
 # ── Workdir inspection ───────────────────────────────────────────────────────
 
 def read_config(workdir: Path) -> dict:

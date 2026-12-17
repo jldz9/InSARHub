@@ -18,79 +18,14 @@ Site: Parowan Valley, Utah -- see _harness.py.
 
 from __future__ import annotations
 
-import time
 
 import pytest
 
 import _backends
+import _gui
 from _harness import assert_produced, assert_workflow_recorded, stack_for
 
 pytestmark = [pytest.mark.e2e, pytest.mark.needs_network, pytest.mark.needs_creds]
-
-JOB_POLL_SECONDS = 10
-
-
-def _wait_for_job(client, job_id: str, timeout: int, what: str = "job") -> dict:
-    """Poll /api/jobs/{id} the way the frontend does.
-
-    The GUI never blocks on a long operation -- it starts one and polls -- so a
-    test that waited on the response would exercise a code path no user takes.
-
-    CAREFUL: for /api/folder-process this reports "done" as soon as the work is
-    SUBMITTED, not when it finishes -- routes/processor.py calls _finish_job
-    with status="done", progress=100 and the message "Processing running in
-    background." Use _wait_for_processing() after it; this alone is not enough.
-    """
-    deadline = time.monotonic() + timeout
-    last = {}
-    while time.monotonic() < deadline:
-        response = client.get(f"/api/jobs/{job_id}")
-        assert response.status_code == 200, (
-            f"job {job_id} vanished from /api/jobs: {response.status_code}"
-        )
-        last = response.json()
-        status = str(last.get("status", "")).lower()
-        if status in {"done", "completed", "succeeded", "finished"}:
-            return last
-        if status in {"error", "failed"}:
-            pytest.fail(f"{what} failed: {last}")
-        time.sleep(JOB_POLL_SECONDS)
-    raise TimeoutError(f"{what} did not finish within {timeout}s; last state: {last}")
-
-
-def _wait_for_processing(client, workdir, processor_type: str,
-                        timeout: int, poll: int = 60) -> str:
-    """Wait for the actual processing, not merely its submission.
-
-    /api/folder-process marks its job done the moment submit() returns, because
-    that endpoint's job really is "submit the work" -- the real frontend gets
-    per-stage progress from a different call (JobQueueDrawer.tsx polls
-    /api/folder-local-jobs and /api/folder-hyp3-jobs). A test that stops at the
-    submit job's "done" therefore runs the analyzer against an empty folder and
-    blames the analyzer.
-
-    POST /api/folder-local-action with action="refresh" runs the processor's own
-    refresh() -- the same code path as `insarhub processor refresh` -- and
-    returns its status table, which is the authoritative answer.
-    """
-    deadline = time.monotonic() + timeout
-    last = ""
-    while time.monotonic() < deadline:
-        started = _post(client, "/api/folder-local-action", {
-            "folder_path": str(workdir),
-            "processor_type": processor_type,
-            "action": "refresh",
-        })
-        if job_id := started.get("job_id"):
-            state = _wait_for_job(client, job_id, timeout=600, what="refresh")
-            last = str(state.get("message", ""))
-        if last and "PENDING" not in last and "RUNNING" not in last:
-            return last
-        time.sleep(poll)
-    raise TimeoutError(
-        f"{processor_type} still had PENDING/RUNNING steps after {timeout}s:\n{last}"
-    )
-
 
 def search_body(spec, stack, workdir) -> dict:
     """The body SearchRequest actually wants.
@@ -194,56 +129,56 @@ def test_gui_parses_an_uploaded_aoi_file(live_api):
 
 @pytest.mark.needs_mintpy
 def test_hyp3_full_pipeline_via_gui(require_workflow, workflow_dir, live_api):
-    """Search -> download -> process -> analyze, entirely over HTTP.
+    """Search -> select pairs -> download -> HyP3 -> MintPy, entirely over HTTP.
 
-    HyP3 is the pipeline a GUI user is most likely to run: no local backend, and
-    the long waits are exactly the polling behaviour the panels implement.
+    HyP3 is the pipeline a GUI user is most likely to run: no local backend,
+    and the long waits are exactly the polling the panels implement. Spends
+    real HyP3 credits.
     """
     workflow = "hyp3_s1"
     require_workflow(workflow)
-    spec, stack = _backends.WORKFLOWS[workflow], stack_for(workflow)
-    workdir = workflow_dir(workflow)
+    spec = _backends.WORKFLOWS[workflow]
+    folder = _gui.add_job(live_api, workflow, workflow_dir(f"gui_{workflow}"))
 
-    _post(live_api, "/api/search", search_body(spec, stack, workdir))
+    _gui.download(live_api, workflow, folder)
+    _gui.submit(live_api, spec["processor"], folder)
+    _gui.wait_hyp3(live_api, folder, timeout=21600)
+    _gui.analyze(live_api, spec["analyzer"], folder)
 
-    started = _post(live_api, "/api/download-stack", {
-        "workdir": str(workdir),
-        "relativeOrbit": stack.rel_orbit,
-        "frame": stack.frame,
-        "start": stack.start,
-        "end": stack.end,
-        "wkt": stack.aoi_wkt,
-        "downloaderType": spec["downloader"],
-    })
-    if job_id := started.get("job_id"):
-        _wait_for_job(live_api, job_id, timeout=7200, what="download")
+    assert_workflow_recorded(folder, processor=spec["processor"], analyzer=spec["analyzer"])
+    assert_produced(folder, "*timeseries*.h5")
 
-    started = _post(live_api, "/api/folder-process", {
-        "folder_path": str(workdir),
-        "processor_type": spec["processor"],
-    })
-    if job_id := started.get("job_id"):
-        # This only confirms the SUBMISSION landed.
-        _wait_for_job(live_api, job_id, timeout=600, what="submission")
-    # This waits for the processing itself.
-    _wait_for_processing(live_api, workdir, spec["processor"], timeout=21600)
 
-    _post(live_api, "/api/folder-init-analyzer", {
-        "folder_path": str(workdir),
-        "analyzer_type": spec["analyzer"],
-    })
-    steps = live_api.get("/api/analyzer-steps",
-                         params={"analyzer": spec["analyzer"]}).json()
-    started = _post(live_api, "/api/folder-run-analyzer", {
-        "folder_path": str(workdir),
-        "analyzer_type": spec["analyzer"],
-        "steps": steps if isinstance(steps, list) else steps.get("steps", []),
-    })
-    if job_id := started.get("job_id"):
-        _wait_for_job(live_api, job_id, timeout=7200, what="analysis")
+# The four local processors, run on this machine through the GUI. The same
+# routes on SLURM (hpc_mode) are in test_e2e_slurm.py.
+LOCAL_GUI = [
+    pytest.param("isce2_s1", marks=[pytest.mark.needs_isce2, pytest.mark.needs_mintpy]),
+    pytest.param("gmtsar_s1", marks=[pytest.mark.needs_gmtsar, pytest.mark.needs_mintpy]),
+    pytest.param("isce3_burst", marks=pytest.mark.needs_isce3),
+    pytest.param("isce3_nisar", marks=pytest.mark.needs_isce3),
+]
 
-    assert_workflow_recorded(workdir, processor=spec["processor"], analyzer=spec["analyzer"])
-    assert_produced(workdir, "*timeseries*.h5")
+
+@pytest.mark.parametrize("workflow", LOCAL_GUI)
+def test_local_processor_full_pipeline_via_gui(workflow, require_workflow, workflow_dir,
+                                               live_api):
+    """add-job -> (select pairs) -> download -> process -> analyze, over HTTP.
+
+    These are the routes Phase 2 rewired (no per-processor branches left in
+    routes/processor.py), so this is their real-data check.
+    """
+    require_workflow(workflow)
+    spec = _backends.WORKFLOWS[workflow]
+    folder = _gui.add_job(live_api, workflow, workflow_dir(f"gui_{workflow}"))
+
+    _gui.download(live_api, workflow, folder)
+    _gui.submit(live_api, spec["processor"], folder)
+    _gui.wait_local(live_api, spec["processor"], folder, timeout=21600)
+    _gui.analyze(live_api, spec["analyzer"], folder)
+
+    assert_workflow_recorded(folder, processor=spec["processor"], analyzer=spec["analyzer"])
+    if spec["analyzer"].endswith("Mintpy_SBAS"):
+        assert_produced(folder, "*timeseries*.h5")
 
 
 # ── Cross-interface parity ───────────────────────────────────────────────────

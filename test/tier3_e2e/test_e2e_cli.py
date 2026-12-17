@@ -24,7 +24,8 @@ from pathlib import Path
 import pytest
 
 import _backends
-from _harness import assert_produced, assert_workflow_recorded, run_cli, stack_for
+from _harness import (assert_produced, assert_workflow_recorded, run_cli, stack_for,
+                      wait_for_local_processor)
 
 pytestmark = [pytest.mark.e2e, pytest.mark.needs_network, pytest.mark.needs_creds]
 
@@ -126,6 +127,9 @@ def process(spec, workdir, timeout=14400, slc_dir=None):
             *extra, workdir=workdir, timeout=600)
     run_cli("processor", "-N", spec["processor"], "-w", str(workdir), "watch",
             workdir=workdir, timeout=timeout)
+    if not spec["processor"].startswith("Hyp3"):
+        # watch() returns after one refresh for ISCE3 -- see wait_for_local_processor.
+        wait_for_local_processor(spec["processor"], workdir, timeout=timeout)
 
 
 def analyze(spec, workdir, timeout=7200):

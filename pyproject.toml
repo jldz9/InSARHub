@@ -71,6 +71,7 @@ markers = [
     "basic: tier 2 -- imports, CLI and GUI contracts, no real data",
     "e2e: tier 3 -- full workflow against real (minimal) data; needs backends",
     "regression: tier 4 -- one case per previously-fixed bug",
+    "slurm: tier 3 on a SLURM login node -- --hpc-mode workflows, cancel, retry",
     "needs_isce2: requires a working ISCE2 install",
     "needs_isce3: requires ISCE3 + COMPASS + dolphin",
     "needs_gmtsar: requires a GMTSAR install",

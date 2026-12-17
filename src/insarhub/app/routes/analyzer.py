@@ -211,6 +211,26 @@ async def _run_analyzer(job_id: str, req: RunAnalyzerRequest):
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 cfg.write_mintpy_config(cfg_path)
 
+            # HPC mode: submit everything as a single sbatch job instead of
+            # running here. Checked BEFORE the self-contained branch below: the
+            # dolphin analyzers have submit_hpc() too, but used to return
+            # through run() first, so from the GUI they always ran on the web
+            # server's own machine (the CLI submitted them to SLURM).
+            if getattr(cfg, "hpc_mode", False) and hasattr(analyzer, "submit_hpc"):
+                update("Submitting HPC job…", 0)
+                slurm_job_id = analyzer.submit_hpc(steps=req.steps or None)
+                if slurm_job_id is None:
+                    sbatch_path = folder / "sbatch_options.json"
+                    state._finish_job(
+                        job_id, status="error", progress=0,
+                        message=f"No sbatch_options.json found — created a default at "
+                                f"{sbatch_path}. Review the resource settings for this "
+                                f"analysis, then submit again.")
+                    return
+                state._finish_job(job_id, status="done", progress=100,
+                                  message=f"HPC job submitted: {slurm_job_id}")
+                return
+
             # Self-contained analyzers (GMTSAR_SBAS, the dolphin PL analyzers): run() is
             # the whole pipeline -- it handles prep + --container re-invocation
             # internally. No per-step loop, no .mintpy.cfg, no plot().
@@ -226,22 +246,6 @@ async def _run_analyzer(job_id: str, req: RunAnalyzerRequest):
                 update("Finished", 100)
                 state._jobs[job_id]["status"] = "done"
                 state._jobs[job_id]["progress"] = 100
-                return
-
-            # HPC mode: submit everything as a single sbatch job instead of running locally
-            if getattr(cfg, "hpc_mode", False) and hasattr(analyzer, "submit_hpc"):
-                update("Submitting HPC job…", 0)
-                slurm_job_id = analyzer.submit_hpc(steps=req.steps or None)
-                if slurm_job_id is None:
-                    sbatch_path = folder / "sbatch_options.json"
-                    state._finish_job(
-                        job_id, status="error", progress=0,
-                        message=f"No sbatch_options.json found — created a default at "
-                                f"{sbatch_path}. Review the resource settings for step "
-                                f"\"17\" (SBAS), then submit again.")
-                    return
-                state._finish_job(job_id, status="done", progress=100,
-                                  message=f"HPC job submitted: {slurm_job_id}")
                 return
 
             # 'plot' isn't a real MintPy step (TimeSeriesAnalysis.run() would

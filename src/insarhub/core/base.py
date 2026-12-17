@@ -163,6 +163,33 @@ class LocalProcessor(ABC):
 
     Subclasses that define a non-empty ``name`` attribute are automatically
     registered in the Processor registry.
+
+    The lifecycle is a CONTRACT, not a suggestion: the CLI, the GUI and the
+    Python API call every local processor the same way, with no per-processor
+    branches, so every subclass must accept these exact calls
+    (tier2_basic/test_processor_contract.py enforces it):
+
+    ``submit(steps=None, force=False) -> dict``
+        Start the work and return the job table. ``steps`` names steps/stages
+        to (re)run -- only those listed in ``forceable_steps()``; ``force``
+        re-runs work that already SUCCEEDED. A processor that cannot do either
+        raises ValueError saying so, never TypeError.
+    ``refresh(ls=None) -> dict``
+        Re-read status from disk (and SLURM) and return the job table.
+        ``ls`` optionally asks for per-command detail of one step.
+    ``retry() -> dict``
+        Resubmit what FAILED.
+    ``watch(refresh_interval=...) -> dict``
+        BLOCK until nothing is pending or running, then return the job table.
+    ``cancel() -> None``
+        Stop this workdir's work: SLURM managers first, then their children,
+        then a local background executor.
+    ``save() -> Path``
+        Persist the job table; return where it went.
+
+    Behaviour that used to be looked up by processor name is declared here
+    instead -- see ``sbatch_template``, ``forceable_steps`` and
+    ``prepare_pairs``.
     """
 
     name: str
@@ -179,6 +206,10 @@ class LocalProcessor(ABC):
     JOBS_FILE: Optional[str] = None
     JOBS_SUBDIR: Optional[str] = None
 
+    # Content of a FRESH sbatch_options.json for this processor: its own
+    # stage/step keys. Empty means the generic (ISCE2-numbered) template.
+    SBATCH_DEFAULT_TEMPLATE: dict = {}
+
     def __init__(self, config=None):
         if config is None and self.default_config:
             self.config = self.default_config()
@@ -191,24 +222,56 @@ class LocalProcessor(ABC):
         if hasattr(cls, "name") and cls.name:
             Processor.register(cls)
 
+    # ── declared behaviour (replaces name checks in the CLI and GUI) ────────
+
+    @classmethod
+    def sbatch_template(cls) -> dict:
+        """The template a new sbatch_options.json gets for this processor."""
+        if cls.SBATCH_DEFAULT_TEMPLATE:
+            return cls.SBATCH_DEFAULT_TEMPLATE
+        from insarhub.utils.hpc import _SBATCH_DEFAULT_TEMPLATE
+        return _SBATCH_DEFAULT_TEMPLATE
+
+    @classmethod
+    def forceable_steps(cls) -> list[str]:
+        """Names ``submit(steps=...)`` accepts. Empty: steps cannot be forced."""
+        return []
+
+    @classmethod
+    def prepare_pairs(cls, pairs, *, slc_dir=None, orbit_dir=None) -> list[tuple]:
+        """Turn downloader pair output (``stack_*.json``) into what ``__init__`` takes.
+
+        The downloader writes bare ``(reference, secondary)`` scene names;
+        most processors take exactly that.
+        """
+        return [tuple(str(x) for x in p) for p in pairs]
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
     @abstractmethod
-    def submit(self, *args, **kwargs) -> Any:
+    def submit(self, steps: Optional[List[str]] = None, force: bool = False) -> Any:
         pass
 
     @abstractmethod
-    def refresh(self, *args, **kwargs) -> Any:
+    def refresh(self, ls: Any = None) -> Any:
         pass
 
     @abstractmethod
-    def retry(self, *args, **kwargs) -> Any:
+    def retry(self) -> Any:
         pass
 
     @abstractmethod
-    def watch(self, *args, **kwargs) -> Any:
+    def watch(self, refresh_interval: float = 60) -> Any:
         pass
 
+    def cancel(self) -> None:
+        """Stop this workdir's work. Every built-in local processor overrides
+        this; it is not abstract so that a third-party subclass written before
+        cancel() joined the contract still instantiates."""
+        raise NotImplementedError(f"{type(self).__name__} does not support cancel()")
+
     @abstractmethod
-    def save(self, *args, **kwargs) -> Any:
+    def save(self) -> Any:
         pass
 
 class CloudProcessor(ABC):

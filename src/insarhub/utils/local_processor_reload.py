@@ -151,6 +151,18 @@ def _load_local_processor(processor_name: str, workdir: Path, jobs_path: Path,
         if container is not None:
             overrides["container"] = container
         valid = {f.name for f in dataclasses.fields(cfg_cls)}
+        # sbatch_options.json is the source of truth for per-step resources
+        # and is deliberately not persisted in the config, so it must be read
+        # back here. Without it ISCE2_S1's HPC retry() rebuilt every manager
+        # from an empty dict -- Slurmjob_Config defaults: partition "all",
+        # 1 CPU, 4G, 4h, no account. Read-only: never create the file here.
+        sbatch_path = Path(workdir) / "sbatch_options.json"
+        if "sbatch_options_per_step" in valid and sbatch_path.is_file():
+            try:
+                overrides["sbatch_options_per_step"] = json.loads(sbatch_path.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("could not read %s (%s); using default SLURM resources",
+                               sbatch_path, exc)
         cfg = cfg_cls(**{k: v for k, v in overrides.items() if k in valid})
     else:
         cfg = None
@@ -204,19 +216,3 @@ def _load_local_processor(processor_name: str, workdir: Path, jobs_path: Path,
             elif "step" in j:
                 pairs.append((j["step"], j["step"]))
     return processor_cls(pairs=pairs or [("_", "_")], config=cfg)
-
-
-def _call_if_supported(bound_method, **kwargs):
-    """Call bound_method with only the kwargs its real signature accepts.
-
-    Local processors don't all share the same refresh()/watch() shape --
-    e.g. ISCE2_Base.refresh(ls=...) shows per-command detail, a concept
-    GMTSAR_S1 has no equivalent of. Rather than force every processor to
-    accept every other processor's kwargs (or crash on TypeError), only
-    pass what's actually supported; the rest are silently no-ops for
-    processors that don't have that concept.
-    """
-    import inspect
-    sig = inspect.signature(bound_method)
-    supported = {k: v for k, v in kwargs.items() if k in sig.parameters}
-    return bound_method(**supported)

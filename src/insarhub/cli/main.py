@@ -43,7 +43,7 @@ from insarhub.utils.defaults import SELECT_PAIRS_DEFAULTS as _SP, DOWNLOAD_DEFAU
 from insarhub.utils.local_processor_reload import (
     _parse_group_key, _read_config_json, _ROLE_CONFIG_STRIP_FIELDS,
     _read_proc_config_from_folder, _find_subfolder_config, _find_jobs_file,
-    _jobs_glob, _load_local_processor, _call_if_supported, _SAVED_CFG_SKIP,
+    _jobs_glob, _load_local_processor, _SAVED_CFG_SKIP,
 )
 
 
@@ -2011,16 +2011,12 @@ def _proc_local_submit(args, extra_args: list[str]):
         # Preserve full arity -- ISCE2_S1/Hyp3_S1 use 2-tuples (ref, sec), but
         # GMTSAR_S1 requires 4-tuples (ref_safe, ref_eof, sec_safe, sec_eof).
         # Used to hardcode (p[0], p[1]), silently truncating GMTSAR_S1 pairs.
-        pairs      = [tuple(str(x) for x in p) for p in raw_pairs]
-        if processor_name == "GMTSAR_S1" and pairs and len(pairs[0]) == 2:
-            # Downloader output (--select-pairs) is bare ASF scene name
-            # 2-tuples -- no .SAFE suffix, no .EOF orbit filename. Expand into
-            # GMTSAR_S1's required 4-tuples instead of letting __init__ reject
-            # them outright (it requires exactly 4-tuples).
-            from insarhub.processor.gmtsar_s1 import pairs_from_downloader
-            slc_dir_val   = overrides.get("slc_dir") or str(workdir)
-            orbit_dir_val = overrides.get("orbit_dir") or slc_dir_val
-            pairs = pairs_from_downloader(pairs, slc_dir=slc_dir_val, orbit_dir=orbit_dir_val)
+        # Each processor turns downloader pairs into its own shape (GMTSAR_S1
+        # expands them to 4-tuples with .SAFE/.EOF names).
+        slc_dir_val = overrides.get("slc_dir") or str(workdir)
+        pairs = processor_cls.prepare_pairs(
+            raw_pairs, slc_dir=slc_dir_val,
+            orbit_dir=overrides.get("orbit_dir") or slc_dir_val)
         if not pairs:
             print("[ERROR] No pairs found. Use --pairs-file or place stack_*.json in workdir.",
                   file=sys.stderr)
@@ -2033,18 +2029,11 @@ def _proc_local_submit(args, extra_args: list[str]):
 
     # ── Auto-load sbatch_options.json if hpc_mode ─────────────────────────────
     if overrides.get("hpc_mode"):
-        from insarhub.processor.isce2_base import load_or_init_sbatch_options
+        from insarhub.utils.hpc import load_or_init_sbatch_options
         # Each processor's stage set is its own: ISCE2 numbers steps 01..17,
         # GMTSAR uses align/topo/intf/merge, ISCE3_Burst uses dem..unwrap.
-        # Falling through to ISCE2's template for anything unrecognised wrote a
-        # file full of numbered entries that never match a real stage, so every
-        # stage silently fell back to "default" resources.
-        tmpl = getattr(processor_cls, "SBATCH_DEFAULT_TEMPLATE", None)
-        if not tmpl and processor_name == "GMTSAR_S1":
-            from insarhub.processor.gmtsar_s1 import _GMTSAR_SBATCH_DEFAULT_TEMPLATE
-            tmpl = _GMTSAR_SBATCH_DEFAULT_TEMPLATE
-        per_step = (load_or_init_sbatch_options(workdir, default_template=tmpl)
-                    if tmpl else load_or_init_sbatch_options(workdir))
+        per_step = load_or_init_sbatch_options(
+            workdir, default_template=processor_cls.sbatch_template())
         if per_step is None:
             print(
                 f"  Then rerun:\n\n"
@@ -2082,10 +2071,7 @@ def _proc_local_submit(args, extra_args: list[str]):
                                                 for f in dataclasses.fields(cfg)
                                                 if f.name not in _skip_write}}})
 
-    submit_kwargs = {}
-    if getattr(args, "step", None):
-        submit_kwargs["steps"] = args.step
-    processor.submit(**submit_kwargs)
+    processor.submit(steps=getattr(args, "step", None) or None)
 
 
 def _proc_local_refresh(args):
@@ -2100,7 +2086,7 @@ def _proc_local_refresh(args):
     container = _resolve_container_arg(processor_name, getattr(args, "container", None))
     processor = _load_local_processor(processor_name, workdir, jobs_path,
                                       hpc_mode=hpc_mode, container=container)
-    _call_if_supported(processor.refresh, ls=getattr(args, "ls", None))
+    processor.refresh(ls=getattr(args, "ls", None))
 
 
 def _proc_local_retry(args):
@@ -2131,9 +2117,6 @@ def _proc_local_cancel(args):
     container = _resolve_container_arg(processor_name, getattr(args, "container", None))
     processor = _load_local_processor(processor_name, workdir, jobs_path,
                                       hpc_mode=hpc_mode, container=container)
-    if not hasattr(processor, "cancel"):
-        print(f"[ERROR] '{processor_name}' does not support cancel().", file=sys.stderr)
-        sys.exit(1)
     processor.cancel()
 
 
@@ -2165,22 +2148,16 @@ def _proc_run_stage_unit(args):
         # have completely different stage sets, and writing one's template into
         # the other's workdir would fill sbatch_options.json with entries that
         # never match a real stage.
-        from insarhub.processor.isce2_base import load_or_init_sbatch_options
-        tmpl = getattr(processor_cls, "SBATCH_DEFAULT_TEMPLATE", None)
-        if not tmpl:
-            from insarhub.processor.gmtsar_s1 import _GMTSAR_SBATCH_DEFAULT_TEMPLATE
-            tmpl = _GMTSAR_SBATCH_DEFAULT_TEMPLATE
+        from insarhub.utils.hpc import load_or_init_sbatch_options
         overrides["sbatch_options_per_step"] = load_or_init_sbatch_options(
-            workdir, default_template=tmpl) or {}
+            workdir, default_template=processor_cls.sbatch_template()) or {}
 
     pairs_data = _load_pairs(args, workdir)
     raw_pairs  = pairs_data if isinstance(pairs_data, list) else next(iter(pairs_data.values()), [])
-    pairs      = [tuple(str(x) for x in p) for p in raw_pairs]
-    if processor_name == "GMTSAR_S1" and pairs and len(pairs[0]) == 2:
-        from insarhub.processor.gmtsar_s1 import pairs_from_downloader
-        slc_dir_val   = overrides.get("slc_dir") or str(workdir)
-        orbit_dir_val = overrides.get("orbit_dir") or slc_dir_val
-        pairs = pairs_from_downloader(pairs, slc_dir=slc_dir_val, orbit_dir=orbit_dir_val)
+    slc_dir_val = overrides.get("slc_dir") or str(workdir)
+    pairs = processor_cls.prepare_pairs(
+        raw_pairs, slc_dir=slc_dir_val,
+        orbit_dir=overrides.get("orbit_dir") or slc_dir_val)
     if not pairs:
         print("[ERROR] No pairs found.", file=sys.stderr)
         sys.exit(1)
@@ -2226,11 +2203,9 @@ def _proc_local_watch(args):
     container = _resolve_container_arg(processor_name, getattr(args, "container", None))
     processor = _load_local_processor(processor_name, workdir, jobs_path,
                                       hpc_mode=hpc_mode, container=container)
-    # Every processor's watch() takes `refresh_interval` (Hyp3Base, ISCE2_Base,
-    # GMTSAR_S1, ISCE3_Base). This used to pass poll_interval as well, because
-    # GMTSAR_S1 spelled it differently -- and ISCE3_Base's `interval` was not
-    # passed at all, so `watch --interval N` silently used its default there.
-    _call_if_supported(processor.watch, refresh_interval=refresh_interval)
+    # Every local processor's watch() takes `refresh_interval` and blocks until
+    # nothing is running (LocalProcessor contract).
+    processor.watch(refresh_interval=refresh_interval)
 
 
 def cmd_analyzer(args, extra_args: list[str]):

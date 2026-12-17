@@ -12,6 +12,7 @@ import insarhub.app.state as state
 from insarhub.app.models import ProcessRequest, Hyp3ActionRequest, LocalActionRequest
 from insarhub.app.state import _apply_config_from_dict, _finish_job, write_insarhub_config
 from insarhub.commands.processor import SaveJobsCommand, SubmitCommand
+from insarhub.core.base import LocalProcessor
 from insarhub.core.registry import Processor
 from insarhub.utils.local_processor_reload import _jobs_glob, _load_local_processor
 
@@ -30,17 +31,18 @@ def _needs_stack_file(proc_cls, processor_config: dict | None) -> bool:
 
 
 def _sbatch_default_template_for(processor_type: str) -> dict:
-    """Which sbatch_options.json default template a fresh file should get,
-    by processor -- mirrors cli/main.py's _proc_local_submit branching (the
-    CLI already got this right; these three GUI call sites hadn't). Without
-    this, every GUI-driven HPC submission/edit -- regardless of processor --
-    silently defaulted to ISCE2_S1's numbered "01".."17" template, so a
-    GMTSAR_S1 workdir's first-ever GUI submission seeded the file with
-    irrelevant ISCE steps instead of GMTSAR's own align/topo/intf/merge."""
-    if processor_type == "GMTSAR_S1":
-        from insarhub.processor.gmtsar_s1 import _GMTSAR_SBATCH_DEFAULT_TEMPLATE
-        return _GMTSAR_SBATCH_DEFAULT_TEMPLATE
-    from insarhub.processor.isce2_base import _SBATCH_DEFAULT_TEMPLATE
+    """The template a fresh sbatch_options.json gets: the processor's own.
+
+    Declared by each processor (LocalProcessor.sbatch_template). This used to
+    special-case GMTSAR_S1 here and hand everything else ISCE2_S1's numbered
+    "01".."17" template -- so an ISCE3_Burst/ISCE3_NISAR workdir's first GUI
+    HPC submission got ISCE's steps instead of dem/tec/cslc/..., and every
+    stage silently ran on "default" resources. The CLI already asked the class.
+    """
+    cls = Processor._registry.get(processor_type)
+    if cls is not None and issubclass(cls, LocalProcessor):
+        return cls.sbatch_template()
+    from insarhub.utils.hpc import _SBATCH_DEFAULT_TEMPLATE
     return _SBATCH_DEFAULT_TEMPLATE
 
 
@@ -107,21 +109,18 @@ async def _run_folder_process(job_id: str, req: ProcessRequest):
             if hasattr(cfg, "__post_init__"):
                 cfg.__post_init__()  # re-resolve any "auto"/"" values reintroduced by user dict
 
-            if req.processor_type == "GMTSAR_S1" and pairs and len(pairs[0]) == 2:
-                # stack_p*_f*.json pairs are bare ASF scene name 2-tuples --
-                # no .SAFE suffix, no .EOF orbit filename. Expand into
-                # GMTSAR_S1's required 4-tuples, same conversion the CLI
-                # uses (cli/main.py's submit dispatch).
-                from insarhub.processor.gmtsar_s1 import pairs_from_downloader
-                pairs = pairs_from_downloader(pairs, slc_dir=cfg.slc_dir, orbit_dir=cfg.orbit_dir)
+            is_local = issubclass(proc_cls, LocalProcessor)
+            if is_local and pairs:
+                # stack_p*_f*.json pairs are bare ASF scene names; each
+                # processor turns them into its own shape (GMTSAR_S1: 4-tuples
+                # with .SAFE/.EOF names) -- the same call the CLI makes.
+                pairs = proc_cls.prepare_pairs(
+                    pairs, slc_dir=getattr(cfg, "slc_dir", None),
+                    orbit_dir=getattr(cfg, "orbit_dir", None))
 
             cfg.pairs = pairs
 
             proc_cfg = state._cfg_dict(cfg, exclude=("workdir", "pairs"))
-
-            import inspect as _inspect
-            _sig = _inspect.signature(proc_cls.__init__).parameters
-            is_local = "pairs" in _sig
 
             if req.dry_run:
                 if not needs_stack:
@@ -147,7 +146,7 @@ async def _run_folder_process(job_id: str, req: ProcessRequest):
                 # Local processor (e.g. ISCE2_S1): load sbatch options, submit directly.
                 # Only relevant in HPC mode; auto-generates the file (steps 01-17) if missing.
                 if getattr(cfg, "hpc_mode", False):
-                    from insarhub.processor.isce2_base import load_or_init_sbatch_options
+                    from insarhub.utils.hpc import load_or_init_sbatch_options
                     per_step = load_or_init_sbatch_options(
                         folder, default_template=_sbatch_default_template_for(req.processor_type))
                     if per_step is None:
@@ -159,11 +158,7 @@ async def _run_folder_process(job_id: str, req: ProcessRequest):
                         return
                     cfg.sbatch_options_per_step = per_step
                 processor = proc_cls(pairs=pairs, config=cfg)
-                # Only pass steps if actually requested -- GMTSAR_S1.submit()
-                # (unlike ISCE2_S1's) takes no steps kwarg at all, so
-                # submit(steps=None) still raises TypeError.
-                submit_kwargs = {"steps": req.steps} if req.steps else {}
-                jobs = processor.submit(**submit_kwargs)
+                jobs = processor.submit(steps=req.steps or None)
                 n_steps = len(jobs) if isinstance(jobs, dict) else len(pairs)
                 # Persist the run config with the resolved `container` (the image
                 # the user submitted, or null for a host run). Written AFTER
@@ -409,10 +404,6 @@ async def _run_local_action(job_id: str, req: LocalActionRequest):
                 state._finish_job(job_id, status="done", message="Retry submitted. New job file saved.")
 
             elif req.action == "cancel":
-                if not hasattr(processor, "cancel"):
-                    state._finish_job(job_id, status="error", progress=0,
-                                       message=f"{req.processor_type} does not support cancel()")
-                    return
                 state._jobs[job_id]["message"] = "Cancelling jobs…"
                 processor.cancel()
                 state._finish_job(job_id, status="done", message="Cancel sent.")
@@ -421,12 +412,9 @@ async def _run_local_action(job_id: str, req: LocalActionRequest):
                 if not req.steps:
                     state._finish_job(job_id, status="error", progress=0, message="No steps selected.")
                     return
-                import inspect as _inspect
-                if "steps" not in _inspect.signature(processor.submit).parameters:
-                    # Defensive: unreachable in practice today since
-                    # /api/processor-steps returns [] for non-step-capable
-                    # processors (e.g. GMTSAR_S1) and the frontend gates the
-                    # force-steps UI on that being non-empty.
+                if not proc_cls.forceable_steps():
+                    # The frontend gates the force-steps UI on
+                    # /api/processor-steps being non-empty; this guards direct calls.
                     state._finish_job(job_id, status="error", progress=0,
                                        message=f"{req.processor_type} does not support forcing individual steps")
                     return
@@ -435,7 +423,7 @@ async def _run_local_action(job_id: str, req: LocalActionRequest):
                     for m in processor.jobs.values()
                 )
                 if is_hpc:
-                    from insarhub.processor.isce2_base import load_or_init_sbatch_options
+                    from insarhub.utils.hpc import load_or_init_sbatch_options
                     per_step = load_or_init_sbatch_options(
                         folder, default_template=_sbatch_default_template_for(req.processor_type))
                     if per_step is None:
@@ -447,7 +435,9 @@ async def _run_local_action(job_id: str, req: LocalActionRequest):
                         return
                     processor.config.sbatch_options_per_step = per_step
                 state._jobs[job_id]["message"] = f"Forcing step(s): {', '.join(req.steps)}…"
-                processor.submit(steps=req.steps)
+                # force: a stage that already SUCCEEDED must still re-run --
+                # that is what "force" means here (ISCE3 skips it otherwise).
+                processor.submit(steps=req.steps, force=True)
                 state._finish_job(job_id, status="done",
                                   message=f"Forced {len(req.steps)} step(s) to (re)run: {', '.join(req.steps)}")
 
@@ -462,22 +452,16 @@ async def _run_local_action(job_id: str, req: LocalActionRequest):
 
 @router.get("/api/processor-steps")
 async def get_processor_steps(processor: str):
-    """List forceable step names for a local processor (e.g. ISCE2_S1), for --step-style GUI submission."""
-    if processor != "ISCE2_S1":
+    """Step/stage names a local processor can be asked to (re)run on their own.
+
+    Declared by the processor (LocalProcessor.forceable_steps): ISCE2_S1's
+    run files, ISCE3_Burst/ISCE3_NISAR's stages, nothing for GMTSAR_S1. This
+    used to answer for ISCE2_S1 only, so the GUI never offered ISCE3's stages.
+    """
+    cls = Processor._registry.get(processor)
+    if cls is None or not issubclass(cls, LocalProcessor):
         return {"steps": []}
-    from insarhub.processor.isce2_base import _SBATCH_DEFAULT_TEMPLATE
-    steps = [
-        f"run_{num}_{name}"
-        for num, name in _SBATCH_DEFAULT_TEMPLATE["_steps"].items()
-        # "17" is the SBAS analyzer step and "manager" is a manager-config key
-        # (documentation text), neither of which is a forceable ISCE2_S1 processor step.
-        if num not in ("17", "manager")
-    ]
-    return {"steps": steps}
-
-
-
-
+    return {"steps": cls.forceable_steps()}
 
 
 @router.get("/api/folder-sbatch-options")
@@ -502,7 +486,7 @@ async def get_sbatch_options(path: str, processor: str | None = None):
     folder = Path(path).expanduser().resolve()
     if not folder.exists():
         raise HTTPException(status_code=404, detail="Folder not found")
-    from insarhub.processor.isce2_base import load_or_init_sbatch_options
+    from insarhub.utils.hpc import load_or_init_sbatch_options
     proc_type = processor or state._read_processor_type(folder) or "ISCE2_S1"
     template = _sbatch_default_template_for(proc_type)
     # Shared migrate/load/upgrade logic (also renames legacy srun_options.json,

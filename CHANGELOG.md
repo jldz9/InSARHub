@@ -2,11 +2,60 @@
 
 ## [Unreleased]
 
+### Summary
+
+This release makes the four local processors (`ISCE2_S1`, `GMTSAR_S1`, `ISCE3_Burst`, `ISCE3_NISAR`) behave as one family.
+
+* **One runtime.** Background runs, container runs and cancel share one module instead of six copied code paths.
+* **One lifecycle.** The CLI and GUI drive every processor through the same calls, with no per-processor branches.
+* **Bug fixes.** Seven bugs fixed, mostly in HPC mode: executor log output, walltime parsing, failed-command markers, the QOS limit, retry resources, and the GUI's sbatch template and dolphin analysis. Cancel now stops SLURM managers before their children for ISCE2 and ISCE3, so no jobs are orphaned.
+* **Testing.** HyP3 and the four local processors each get a full real-data workflow on the minimal stack, through the CLI and the GUI. Those workflows run on one machine or as SLURM batch jobs, and the local processors also run in SLURM HPC mode. Golden snapshots now pin the generated ISCE2 and ISCE3 HPC scripts.
+
+Behaviour you may notice:
+
+* `insarhub processor -N ISCE3_Burst watch` (and ISCE3_NISAR) now waits until processing finishes, as it already did for the other processors.
+* ISCE2 step-group managers appear in `squeue` as `i<NN-MM>_mgr` instead of `_grp`.
+* The `--hpc-mode --dry-run` time column uses SLURM's `D-HH:MM:SS` format.
+* `GMTSAR_S1.submit(steps=...)` raises a `ValueError` that explains why, instead of a `TypeError`.
+
 ### HyP3 Job Naming
 
 * Every job in a submission now shares one HyP3 name — `project_name`, default `ifg_<YYYYMMDD_HHMMSS>`. `find_jobs(name=...)` matches exactly, so only a shared name makes a whole project retrievable in one query. The interferogram is identified by its granules instead, in a new `PAIR` column.
 * `refresh()` and `download()` look jobs up by project name rather than scanning a hardcoded 20-day window, so a stack revisited weeks later is reachable again. `hyp3_jobs.json` gained `project_name` and per-job granules; files without them keep the old search.
 * `submit()` refuses pairs this work directory already submitted, matched on acquisition dates rather than granule IDs — HyP3 charges per job and accepts duplicates silently. Override with `force_submit=True` / `--force-submit`; `retry()` always forces.
+
+### Local Processors
+
+* One shared runtime (`processor/_runtime.py`) now runs, containerizes and cancels `ISCE2_S1`, `ISCE3_Burst`/`ISCE3_NISAR` and `GMTSAR_S1`, replacing six copied fork blocks — a fix there reaches all three. No API, CLI or GUI change.
+* `ISCE2_S1` step groups now use the shared SLURM manager: they wait out queue submit limits instead of aborting, and recheck a late `.done` marker (then `sacct`) before declaring a task failed. Group managers are named `i<NN-MM>_mgr` (was `_grp`).
+* `ISCE2_S1` `cancel()` now stops managers before their children, so none are orphaned mid-cancel, and finds chained managers without a prior `refresh()`.
+
+### Local Processor Contract
+
+* `ISCE2_S1`, `GMTSAR_S1`, `ISCE3_Burst` and `ISCE3_NISAR` now share one lifecycle: `submit(steps=None, force=False)`, `refresh(ls=None)`, `retry()`, `watch(refresh_interval)`, `cancel()`, `save() -> Path`. The CLI and GUI call them identically, with no per-processor branches.
+* Behaviour the CLI and GUI used to look up by processor name is declared on the class: `sbatch_template()`, `forceable_steps()`, `prepare_pairs()`.
+* `ISCE3_Burst`/`ISCE3_NISAR` `watch` now blocks until nothing is running, like every other processor; it used to refresh once and return.
+* `ISCE3_Burst`/`ISCE3_NISAR` `cancel()` stops managers before children, matching ISCE2/GMTSAR.
+* `ISCE2_S1.submit(force=True)` re-runs steps that already succeeded; `GMTSAR_S1.submit()` explains that it cannot run single steps instead of raising `TypeError`.
+* The GUI can now force individual ISCE3 stages (previously ISCE2 only).
+
+### Bug Fixes
+
+* Fixed `executor.log` missing InSARHub's own output under Jupyter (or any replaced `sys.stdout`), and losing the last lines on exit.
+* Fixed `ISCE2_S1` misreading day-prefixed walltimes: dry runs flagged `1-00:00:00` as invalid, and step groups with `2-12` got 12 minutes instead of 12 hours.
+* Fixed `ISCE2_S1` step groups not recording which command failed: under `set -e` a failing command ended the task before its `.fail` marker was written.
+* Fixed `ISCE3_Burst`/`ISCE3_NISAR` HPC submissions ignoring the QOS clamp on `--worker`: managers were written before the limit was applied.
+* Fixed the GUI writing ISCE2's numbered sbatch template into `ISCE3_Burst`/`ISCE3_NISAR` workdirs, so every stage ran on default resources.
+* Fixed GUI dolphin analysis (`ISCE3_Dolphin_*_PL`) running inside the web server even with `hpc_mode` on; it is now submitted to SLURM like the CLI does.
+* Fixed `ISCE2_S1` HPC `retry` (CLI and GUI) ignoring `sbatch_options.json`: reloaded processors never read it back, so retried steps went to partition `all` with 1 CPU, 4G and no account.
+
+### Testing
+
+* Golden snapshots of generated HPC scripts, a fake-SLURM run of the ISCE2 group manager, and behavioural tests of the background executor.
+* `scripts/slurm_e2e/`: builds one env per backend (HyP3, ISCE2, GMTSAR, ISCE3) and submits one SLURM job per processor, each running the full minimal-stack workflow through time-series analysis.
+* Tier-3 CLI tests wait on each processor's real stage status before running the analysis.
+* Real-data GUI tests for every local processor, locally and on SLURM. The HyP3 GUI test was rewritten: it skipped pair selection, polled a route without a required field, and asked for analyzer steps with the wrong parameter, so it could not pass.
+* New SLURM leg of tier 3 (`pytest -m "e2e and slurm"` on a login node): full `--hpc-mode` workflows for ISCE2, GMTSAR (pair and stack) and ISCE3 (burst and NISAR), plus cancel and retry.
 
 ### Deprecations
 

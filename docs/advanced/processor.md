@@ -241,7 +241,7 @@ Processor.available()
 
         Only the *first* group's manager is submitted directly by `submit()`. Every manager chain-submits the next group's manager itself right after it succeeds — via its own trailing `sbatch` call, not a SLURM `--dependency` — so at most one manager (plus its own ≤`max_concurrent_hpc` children) is ever sitting in the queue at a time, instead of every group's manager being pre-submitted up front. This matters because SLURM's submitted-jobs-per-user QOS limit counts jobs that are merely waiting on a dependency just as much as running ones; pre-submitting the whole chain could exhaust that limit on managers doing nothing but waiting their turn. A failed or cancelled manager simply never submits the next one, so the chain halts on its own — no separate cleanup needed for the not-yet-submitted remainder. `refresh()` picks up each newly chain-submitted job's ID automatically (written to a small `chained_job_id.txt` next to the group's logs) as soon as it's submitted.
 
-        Manager job names are short and state which run(s) they own: `i<NN>_mgr` for a single-step manager (e.g. `i04_mgr` for `run_04_...`), `i<NN>-<MM>_grp` for a group manager spanning steps NN–MM (e.g. `i02-03_grp`) — handy for reading `squeue` at a glance.
+        Manager job names are short and state which run(s) they own: `i<NN>_mgr` for a single-step manager (e.g. `i04_mgr` for `run_04_...`), `i<NN>-<MM>_mgr` for a group manager spanning steps NN–MM (e.g. `i02-03_mgr`) — handy for reading `squeue` at a glance.
 
         ```python
         cfg = ISCE2_S1_Config(

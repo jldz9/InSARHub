@@ -190,8 +190,11 @@ cython_debug/
 # Visual Studio Code
 .vscode/
 
-# Claude Code
-.claude/
+# Claude Code: share the project subagents and their routing guide; keep
+# personal settings (settings.local.json) and everything else local.
+.claude/*
+!.claude/agents/
+!.claude/CLAUDE.md
 
 # Ruff stuff:
 .ruff_cache/

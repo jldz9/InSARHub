@@ -136,6 +136,8 @@ from pathlib import Path
 from insarhub.config import GMTSAR_S1_Config
 from insarhub.config.paths import GMTSARPaths
 from insarhub.core import LocalProcessor
+from insarhub.processor import _runtime
+from insarhub.utils.slurm_manager import live_job_names
 from insarhub.utils.slurm_manager import sbatch_template_header
 from insarhub.utils.tool import Slurmjob_Config
 
@@ -600,6 +602,21 @@ class GMTSAR_S1(LocalProcessor):
     compatible_downloader = "S1_SLC"
     default_config = GMTSAR_S1_Config
     JOBS_FILE = JOBS_FILE      # "gmtsar_jobs.json" -- module constant, exposed for cli/main.py
+    SBATCH_DEFAULT_TEMPLATE = _GMTSAR_SBATCH_DEFAULT_TEMPLATE   # align/topo/intf/merge, not ISCE's 01..17
+
+    @classmethod
+    def prepare_pairs(cls, pairs, *, slc_dir=None, orbit_dir=None) -> list[tuple]:
+        """Expand downloader 2-tuples into GMTSAR_S1's 4-tuples.
+
+        stack_*.json pairs are bare ASF scene names; GMTSAR needs
+        (ref_safe, ref_eof, sec_safe, sec_eof). Already-4-tuple input passes
+        through.
+        """
+        pairs = [tuple(str(x) for x in p) for p in pairs]
+        if pairs and len(pairs[0]) == 2:
+            pairs = pairs_from_downloader(pairs, slc_dir=slc_dir,
+                                          orbit_dir=orbit_dir or slc_dir)
+        return pairs
     JOBS_SUBDIR = "gmtsar"  # matches case_dir property below; sibling to
                             # workdir/isce/, workdir/hyp3/, workdir/mintpy/
 
@@ -1695,132 +1712,57 @@ class GMTSAR_S1(LocalProcessor):
 
     def _reinvoke_via_container(self, action: str) -> None:
         """Re-run this same `insarhub processor ... {action}` CLI call
-        inside self.config.container instead of on the host.
+        inside self.config.container instead of on the host, detached in the
+        background.
 
         Mirrors ISCE2_Base._reinvoke_via_container (see its docstring for
         the full container-mechanics writeup: bind-mounting the workdir,
         why gmtsar_root/gmtsar_env_bin auto-detection is skipped when
         container is set -- see __init__ -- and why `container` itself is
-        excluded from cfg_dict/not persisted, to avoid infinite recursion
-        once actually running inside the container). Simpler than ISCE's
-        version: GMTSAR's local mode backgrounds via a daemon thread inside
-        whichever process calls submit() (see _run_local_or_sync()), not a
-        forked detached host process, so there's no INSARHUB_HOST_PID-style
-        liveness marker to thread through.
+        excluded from the persisted config, to avoid infinite recursion
+        once actually running inside the container). No INSARHUB_HOST_PID
+        is passed: nothing on GMTSAR's container side reads one.
         """
-        import dataclasses
-
-        from insarhub.utils.config_io import write_insarhub_config
-        from insarhub.utils.container import wrap_container_cmd
-
-        cfg_dict = {
-            f.name: getattr(self.config, f.name)
-            for f in dataclasses.fields(self.config)
-            if f.name not in ("container", "workdir", "saved_job_path")
-        }
-        write_insarhub_config(self.workdir, {
-            "processor": {"type": type(self).name, "config": cfg_dict}
-        })
-
-        cli_cmd = (f"INSARHUB_CONTAINER_CHILD=1 insarhub processor "
-                   f"-N {type(self).name} -w {self.workdir} {action}")
-
         self.case_dir.mkdir(parents=True, exist_ok=True)
-        log_file = self._paths.executor_log
-        pid_file = self._paths.executor_pid
-        if os.name == "posix":
-            pid = os.fork()
-            if pid == 0:  # child -- detach and run
-                try:
-                    os.setsid()
-                    # Redirect stdout/stderr FIRST, before any work, so a
-                    # failure lands in executor.log (os._exit below never
-                    # flushes Python's buffered stderr).
-                    with open(log_file, "w") as _lf:
-                        # dup2 onto raw fds 1/2, not sys.stdout.fileno() -- that raises
-                        # io.UnsupportedOperation whenever sys.stdout has been replaced
-                        # (pytest capture, Jupyter/Colab, contextlib.redirect_stdout),
-                        # killing the forked executor before any stage runs.
-                        os.dup2(_lf.fileno(), 1)
-                        os.dup2(_lf.fileno(), 2)
-                    wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-                    subprocess.run(wrapped, shell=True)
-                except BaseException as exc:
-                    import traceback
-                    try:
-                        with open(log_file, "a") as _lf:
-                            _lf.write(f"\n[executor] container run failed: {exc}\n")
-                            traceback.print_exc(file=_lf)
-                            _lf.flush()
-                    except Exception:
-                        pass
-                finally:
-                    os._exit(0)
-            # parent
-            pid_file.write_text(str(pid))
-            print(f"Container executor running in background (PID {pid}).")
-            print(f"  log : {log_file}")
-            print(f"  Use 'refresh' to check status, 'cancel' to stop.")
-        else:
-            # Windows: no fork -- run blocking
-            wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-            subprocess.run(wrapped, shell=True)
+        _runtime.run_in_container(self, action, pass_host_pid=False)
 
     def _run_local_or_sync(self, target, args: tuple = ()) -> None:
-        """Start target as a daemon thread (returns immediately), unless
-        INSARHUB_CONTAINER_CHILD is set -- then run it synchronously
-        instead, so this (already backgrounded, by _reinvoke_via_container's
-        fork) container-side foreground process doesn't exit -- and get
-        torn down by `docker run --rm` -- before the work finishes. Mirrors
-        ISCE2_Base._start_local_background's INSARHUB_CONTAINER_CHILD check,
-        adapted to GMTSAR's daemon-thread (not forked-process) local mode.
+        """Run target(*args) in a detached background process (returns
+        immediately), unless this is the container side of a container run --
+        then run it synchronously, so this foreground process doesn't exit and
+        get torn down by `docker run --rm` before the work finishes (see
+        _runtime.in_container_child).
+
+        A detached process rather than a daemon thread: its output goes to
+        case_dir/executor.log -- the whole run's main log, mirroring
+        ISCE2/ISCE3's executor.log -- and cancel() gets a real PID
+        (case_dir/executor.pid) to SIGTERM.
         """
-        if os.environ.get("INSARHUB_CONTAINER_CHILD"):
+        if _runtime.in_container_child():
             target(*args)
             return
-        # Fork a detached process (not a daemon thread) so its stdout/stderr can
-        # be redirected to case_dir/executor.log -- the whole run's main log,
-        # mirroring ISCE2/ISCE3's executor.log -- and so cancel() has a real PID
-        # (case_dir/executor.pid) to SIGTERM. A thread shares the backend's
-        # stdout and leaves no PID, so neither worked before.
         self.case_dir.mkdir(parents=True, exist_ok=True)
-        log_file = self._paths.executor_log
-        pid_file = self._paths.executor_pid
-        if os.name != "posix":
-            target(*args)  # Windows: no fork -- run blocking
-            return
-        pid = os.fork()
-        if pid == 0:  # child -- detach, redirect, run
-            try:
-                os.setsid()
-                with open(log_file, "w") as _lf:
-                    # dup2 onto raw fds 1/2, not sys.stdout.fileno() -- that raises
-                    # io.UnsupportedOperation whenever sys.stdout has been replaced
-                    # (pytest capture, Jupyter/Colab, contextlib.redirect_stdout),
-                    # killing the forked executor before any stage runs.
-                    os.dup2(_lf.fileno(), 1)
-                    os.dup2(_lf.fileno(), 2)
-                target(*args)
-            except BaseException as exc:
-                import traceback
-                try:
-                    with open(log_file, "a") as _lf:
-                        _lf.write(f"\n[executor] local run failed: {exc}\n")
-                        traceback.print_exc(file=_lf)
-                        _lf.flush()
-                except Exception:
-                    pass
-            finally:
-                os._exit(0)
-        pid_file.write_text(str(pid))  # parent
-        print(f"Local executor running in background (PID {pid}).")
-        print(f"  log : {log_file}")
+        _runtime.run_detached(lambda: target(*args),
+                              log_file=self._paths.executor_log,
+                              pid_file=self._paths.executor_pid)
 
     # ------------------------------------------------------------------ #
     #  LocalProcessor interface                                          #
     # ------------------------------------------------------------------ #
 
-    def submit(self) -> dict:
+    def submit(self, steps: list[str] | None = None, force: bool = False) -> dict:
+        """Run the whole GMTSAR pipeline (pair mode or stack mode).
+
+        ``steps`` and ``force`` exist for the shared LocalProcessor contract
+        only: GMTSAR_S1 runs its pipeline as a unit and cannot (re)run one
+        stage on its own, so either raises instead of being silently ignored.
+        Use retry() to resume after a failure.
+        """
+        if steps or force:
+            raise ValueError(
+                f"{type(self).name} runs its whole pipeline and cannot run "
+                f"individual steps or force a re-run (got steps={steps!r}, "
+                f"force={force}); use retry() to resume after a failure.")
         # Stamp the folder with what produced it. Downloaders, analyzers and
         # Hyp3_S1 all do this; ISCE2_S1, GMTSAR_S1 and the ISCE3 processors did
         # not, so a workdir driven through the Python API ended up recording an
@@ -2089,30 +2031,8 @@ class GMTSAR_S1(LocalProcessor):
         self.save()
         return self.jobs
 
-    @staticmethod
-    def _live_job_names() -> dict[str, str]:
-        """``{job_id: job_name}`` for this user's queued/running jobs.
-
-        Deliberately NOT slurm_manager.slurm_active_jobs(), which maps job id
-        -> STATE. Both are dict[str, str], so confusing them fails silently: a
-        name check against "PENDING"/"RUNNING" simply never matches and every
-        job looks absent from the queue.
-        """
-        try:
-            p = subprocess.run(["squeue", "-h", "-u", os.environ.get("USER", ""),
-                                "-o", "%i %j"], text=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               timeout=20)
-            if p.returncode != 0:
-                return {}
-        except Exception:                                        # noqa: BLE001
-            return {}
-        out: dict[str, str] = {}
-        for line in p.stdout.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                out[parts[0].strip()] = parts[1].strip()
-        return out
+    # {job_id: job_name} from squeue; see slurm_manager.live_job_names.
+    _live_job_names = staticmethod(live_job_names)
 
     def _hpc_env_lines(self) -> list[str]:
         """PATH lines a child job needs: GMTSAR's bin plus this interpreter's.
@@ -4991,20 +4911,16 @@ class GMTSAR_S1(LocalProcessor):
         from colorama import Fore, Style
         from insarhub.utils.slurm_manager import slurm_active_jobs
 
-        pid_file = self._paths.executor_pid
-        if pid_file.exists():
-            import signal
-            try:
-                pid = int(pid_file.read_text().strip())
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                    print(f"{Fore.GREEN}Sent SIGTERM to executor (PID {pid})."
-                          f"{Style.RESET_ALL}")
-                except ProcessLookupError:
-                    print(f"{Fore.YELLOW}Process already finished.{Style.RESET_ALL}")
-                pid_file.unlink(missing_ok=True)
-            except Exception as e:
-                print(f"{Fore.RED}Cancel error: {e}{Style.RESET_ALL}")
+        outcome, pid = _runtime.signal_executor(self._paths.executor_pid)
+        if outcome != "none":
+            if outcome == "signalled":
+                print(f"{Fore.GREEN}Sent SIGTERM to executor (PID {pid})."
+                      f"{Style.RESET_ALL}")
+            elif outcome == "finished":
+                print(f"{Fore.YELLOW}Process already finished.{Style.RESET_ALL}")
+            else:
+                print(f"{Fore.YELLOW}Removed a stale executor.pid (no PID in it)."
+                      f"{Style.RESET_ALL}")
             if self.config.stack_mode:
                 for stage in self._stack_stages:
                     status = self._stage_status(stage)
@@ -5041,7 +4957,7 @@ class GMTSAR_S1(LocalProcessor):
                     print(f"{Fore.YELLOW}No p2p SLURM jobs on record to cancel."
                           f"{Style.RESET_ALL}")
                     return
-                subprocess.run(["scancel", *ids], capture_output=True, text=True)
+                _runtime.scancel(ids)
                 for pair in self.pairs:
                     if _read_marker_status(self._status_dir(pair)) in (_PENDING, _RUNNING):
                         _write_marker_status(self._status_dir(pair), _FAILED)
@@ -5092,7 +5008,7 @@ class GMTSAR_S1(LocalProcessor):
                 return 0
             active = slurm_active_jobs()
             live = sum(1 for j in ids if j in active)
-            r = subprocess.run(["scancel"] + ids, capture_output=True, text=True)
+            r = _runtime.scancel(ids)
             if r.returncode != 0:
                 print(f"{Fore.RED}scancel error: {r.stderr.strip()}{Style.RESET_ALL}")
             return live
@@ -5128,10 +5044,11 @@ class GMTSAR_S1(LocalProcessor):
             if status in (_PENDING, _RUNNING):
                 self._set_stage(stage, _FAILED)
 
-    def save(self) -> None:
+    def save(self) -> Path:
         jobs_path = self.case_dir / JOBS_FILE
         jobs_path.parent.mkdir(parents=True, exist_ok=True)
         jobs_path.write_text(json.dumps(self.jobs, indent=2))
+        return jobs_path
 
     # ------------------------------------------------------------------ #
     #  Helpers                                                            #

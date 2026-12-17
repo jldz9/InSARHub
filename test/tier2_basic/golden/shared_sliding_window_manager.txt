@@ -1,0 +1,255 @@
+=== phase/sbatch/demo_0000.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=b_demo_0000
+#SBATCH --output=<TMP>/phase/logs/demo_0000_slurm_%j.out
+#SBATCH --error=<TMP>/phase/logs/demo_0000_slurm_%j.err
+#SBATCH --time=04:00:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --account=proj01
+
+export PATH="/opt/x/bin:$PATH"
+
+if [[ -f <TMP>/phase/logs/cmd_0000.done ]]; then echo "cmd_0000 already done, skipping."; exit 0; fi
+
+_t0=$(date +%s)
+echo "[$(date)] START demo cmd_0000"
+run-a --idx 0 > <TMP>/phase/logs/cmd_0000.log 2>&1
+_rc=$?
+_elapsed=$(( $(date +%s) - _t0 ))
+if [[ $_rc -eq 0 ]]; then
+  echo "[$(date)] DONE  demo cmd_0000 elapsed=${_elapsed}s"
+  touch <TMP>/phase/logs/cmd_0000.done
+  rm -f <TMP>/phase/logs/cmd_0000.fail
+else
+  echo "[$(date)] FAIL  demo cmd_0000 elapsed=${_elapsed}s rc=$_rc"
+  echo $_rc > <TMP>/phase/logs/cmd_0000.fail
+  exit $_rc
+fi
+
+=== phase/sbatch/demo_0001.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=b_demo_0001
+#SBATCH --output=<TMP>/phase/logs/demo_0001_slurm_%j.out
+#SBATCH --error=<TMP>/phase/logs/demo_0001_slurm_%j.err
+#SBATCH --time=04:00:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --account=proj01
+
+export PATH="/opt/x/bin:$PATH"
+
+if [[ -f <TMP>/phase/logs/cmd_0001.done ]]; then echo "cmd_0001 already done, skipping."; exit 0; fi
+
+_t0=$(date +%s)
+echo "[$(date)] START demo cmd_0001"
+run-a --idx 1 > <TMP>/phase/logs/cmd_0001.log 2>&1
+_rc=$?
+_elapsed=$(( $(date +%s) - _t0 ))
+if [[ $_rc -eq 0 ]]; then
+  echo "[$(date)] DONE  demo cmd_0001 elapsed=${_elapsed}s"
+  touch <TMP>/phase/logs/cmd_0001.done
+  rm -f <TMP>/phase/logs/cmd_0001.fail
+else
+  echo "[$(date)] FAIL  demo cmd_0001 elapsed=${_elapsed}s rc=$_rc"
+  echo $_rc > <TMP>/phase/logs/cmd_0001.fail
+  exit $_rc
+fi
+
+=== phase/sbatch/demo_0002.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=b_demo_0002
+#SBATCH --output=<TMP>/phase/logs/demo_0002_slurm_%j.out
+#SBATCH --error=<TMP>/phase/logs/demo_0002_slurm_%j.err
+#SBATCH --time=04:00:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --account=proj01
+
+export PATH="/opt/x/bin:$PATH"
+
+if [[ -f <TMP>/phase/logs/cmd_0002.done ]]; then echo "cmd_0002 already done, skipping."; exit 0; fi
+
+_t0=$(date +%s)
+echo "[$(date)] START demo cmd_0002"
+run-a --idx 2 > <TMP>/phase/logs/cmd_0002.log 2>&1
+_rc=$?
+_elapsed=$(( $(date +%s) - _t0 ))
+if [[ $_rc -eq 0 ]]; then
+  echo "[$(date)] DONE  demo cmd_0002 elapsed=${_elapsed}s"
+  touch <TMP>/phase/logs/cmd_0002.done
+  rm -f <TMP>/phase/logs/cmd_0002.fail
+else
+  echo "[$(date)] FAIL  demo cmd_0002 elapsed=${_elapsed}s rc=$_rc"
+  echo $_rc > <TMP>/phase/logs/cmd_0002.fail
+  exit $_rc
+fi
+
+=== phase/sbatch/manager.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=b_demo_mgr
+#SBATCH --output=<TMP>/phase/logs/manager_%j.out
+#SBATCH --error=<TMP>/phase/logs/manager_%j.err
+#SBATCH --time=7-00:00:00
+#SBATCH --partition=long
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=1G
+#SBATCH --account=proj01
+
+set -o pipefail
+
+LOG_DIR="<TMP>/phase/logs"
+SUBMITTED_FILE="<TMP>/phase/logs/submitted_child_jobs.txt"
+N_CMDS=3
+MAX_CONCURRENT=2
+SUBMIT_RETRY_SECS=30
+SUBMIT_MAX_RETRIES=240
+
+CHILD_SCRIPTS=(
+  "<TMP>/phase/sbatch/demo_0000.sbatch"
+  "<TMP>/phase/sbatch/demo_0001.sbatch"
+  "<TMP>/phase/sbatch/demo_0002.sbatch"
+)
+
+write_status() { echo "$1" > "$LOG_DIR/status"; }
+
+trap 'write_status "FAILED:manager killed"; exit 1' TERM INT
+
+echo "[$(date)] Manager: 3 commands, max_concurrent=2"
+write_status "RUNNING"
+> "$SUBMITTED_FILE"
+
+# sliding-window: build list of pending indices (skip already-done)
+PENDING_IDXS=()
+for (( i=0; i<3; i++ )); do
+    IDX=$(printf '%04d' $i)
+    if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+        echo "  cmd_${IDX} SKIPPED (already done)"
+    else
+        PENDING_IDXS+=($i)
+    fi
+done
+
+PENDING_PTR=0
+FAIL_COUNT=0
+declare -A JID_TO_IDX
+
+submit_one() {
+    local raw_idx=${PENDING_IDXS[$PENDING_PTR]}
+    local IDX; IDX=$(printf '%04d' $raw_idx)
+    local result rc attempt=0
+    while : ; do
+        result=$(sbatch "${CHILD_SCRIPTS[$raw_idx]}" 2>&1)
+        rc=$?
+        [[ $rc -eq 0 ]] && break
+        if [[ "$result" == *QOSMaxSubmitJobPerUserLimit* 
+           || "$result" == *AssocMaxSubmitJobLimit* 
+           || "$result" == *"job submit limit"* ]]; then
+            (( attempt++ ))
+            if (( attempt == 1 )); then
+                echo "  [$(date)] cmd_${IDX}: at the queue submit limit; waiting for slots (retrying every ${SUBMIT_RETRY_SECS}s)"
+            fi
+            if (( attempt > SUBMIT_MAX_RETRIES )); then
+                echo "  sbatch gave up on cmd_${IDX} after $attempt attempts: $result"
+                write_status "FAILED:submit limit persisted for cmd_${IDX}"
+                exit 1
+            fi
+            sleep "$SUBMIT_RETRY_SECS"
+            continue
+        fi
+        echo "  sbatch FAILED cmd_${IDX}: $result"
+        write_status "FAILED:sbatch failed for cmd_${IDX}"
+        exit 1
+    done
+    local JID; JID=$(echo "$result" | grep -oE '[0-9]+' | tail -1)
+    JID_TO_IDX[$JID]=$raw_idx
+    echo "$JID" >> "$SUBMITTED_FILE"
+    echo "  [$(date)] cmd_${IDX} -> job $JID"
+    (( PENDING_PTR++ ))
+}
+
+# fill initial window
+while [[ ${#JID_TO_IDX[@]} -lt MAX_CONCURRENT && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; do
+    submit_one
+done
+
+# poll: retire finished jobs, refill slot immediately
+while [[ ${#JID_TO_IDX[@]} -gt 0 ]]; do
+    sleep 30
+    for JID in "${!JID_TO_IDX[@]}"; do
+        squeue --noheader --jobs="$JID" 2>/dev/null | grep -q . && continue
+        raw_idx=${JID_TO_IDX[$JID]}
+        IDX=$(printf '%04d' $raw_idx)
+        if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+            echo "  [$(date)] cmd_${IDX} SUCCEEDED"
+        elif [[ -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then
+            echo "  [$(date)] cmd_${IDX} FAILED"
+            FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+        else
+            # No marker yet -- do NOT conclude failure here. squeue stops
+            # reporting a job the instant it leaves the queue, but the
+            # child's marker write may not be visible to this manager yet
+            # on a shared filesystem (metadata/attribute-cache lag).
+            # Observed for real: g_merge_0003 finished COMPLETED (exit 0:0)
+            # and left cmd_0003.done, yet the manager declared 'no marker'
+            # and failed the whole merge stage, because one false failure
+            # stops the FAIL_COUNT-gated refill below.
+            # Give the marker a grace period, then fall back to sacct,
+            # which is authoritative about how the job actually ended.
+            for _try in 1 2 3 4 5 6; do
+                sleep 5
+                if [[ -f "$LOG_DIR/cmd_${IDX}.done" || -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then break; fi
+            done
+            if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+                echo "  [$(date)] cmd_${IDX} SUCCEEDED (marker appeared late)"
+            elif [[ -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then
+                echo "  [$(date)] cmd_${IDX} FAILED"
+                FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+            else
+                _ST=$(sacct -j "$JID" --noheader --format=State%20 2>/dev/null | head -1 | awk '{print $1}')
+                if [[ "$_ST" == "COMPLETED" ]]; then
+                    echo "  [$(date)] cmd_${IDX} SUCCEEDED (no marker; sacct=COMPLETED)"
+                    : > "$LOG_DIR/cmd_${IDX}.done"
+                else
+                    echo "WARNING: cmd_${IDX} no marker, sacct=${_ST:-unknown} — marking failed"
+                    echo "${_ST:-unknown}" > "$LOG_DIR/cmd_${IDX}.fail"
+                    FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+                fi
+            fi
+        fi
+        unset 'JID_TO_IDX[$JID]'
+        if [[ $FAIL_COUNT -eq 0 && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; then
+            submit_one
+        fi
+    done
+    echo "  [$(date)] running=${#JID_TO_IDX[@]} pending=$(( ${#PENDING_IDXS[@]} - PENDING_PTR ))"
+done
+
+if [[ $FAIL_COUNT -gt 0 ]]; then
+    write_status "FAILED:${FAIL_COUNT} command(s) failed"
+    exit 1
+fi
+write_status "SUCCEEDED"
+echo "[$(date)] demo completed."
+
+_next=$(sbatch "<TMP>/next/manager.sbatch" 2>&1)
+if [[ $? -eq 0 ]]; then
+    _next_jid=$(echo "$_next" | grep -oE '[0-9]+' | tail -1)
+    echo "$_next_jid" > "<TMP>/next/chained_job_id.txt"
+    echo "[$(date)] chained -> job $_next_jid"
+else
+    echo "[$(date)] chain sbatch FAILED: $_next"
+    exit 1
+fi
+exit 0

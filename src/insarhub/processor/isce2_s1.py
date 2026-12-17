@@ -311,8 +311,11 @@ class ISCE2_S1(ISCE2_Base):
 
     # ── Submit ────────────────────────────────────────────────────────────────
 
-    def submit(self, steps: list[str] | None = None) -> dict:
+    def submit(self, steps: list[str] | None = None, force: bool = False) -> dict:
         """Generate run scripts and start sequential step execution.
+
+        force: re-run steps that already SUCCEEDED, as if skip_existing were
+            off for this call. Named ``steps`` are always forced.
 
         steps: optional step name(s) (e.g. ["run_03_average_baseline"]) to
             force back to PENDING and (re)run regardless of their saved
@@ -392,7 +395,8 @@ class ISCE2_S1(ISCE2_Base):
                     self.jobs[step] = self._job_meta(step, script, status)
                 continue
 
-            if requested is None and status == _SUCCEEDED and self.config.skip_existing:
+            if (requested is None and status == _SUCCEEDED
+                    and self.config.skip_existing and not force):
                 print(f"{Fore.YELLOW}  ✓ {step} already succeeded, skipping.{Style.RESET_ALL}")
                 if step not in self.jobs:
                     self.jobs[step] = self._job_meta(step, script, _SUCCEEDED)

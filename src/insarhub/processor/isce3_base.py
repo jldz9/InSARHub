@@ -28,14 +28,16 @@ import hashlib
 import logging
 import os
 import shutil
-import subprocess
 import sys
+import time
 from pathlib import Path
 
 from colorama import Fore, Style
 
 from insarhub.config.paths import ISCE3Paths
 from insarhub.core.base import LocalProcessor
+from insarhub.processor import _runtime
+from insarhub.utils.slurm_manager import live_job_names
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +113,11 @@ class ISCE3_Base(LocalProcessor):
     #: processing stack builds jobs that all fail identically, minutes later,
     #: with a ModuleNotFoundError buried in a per-job log.
     REQUIRED_MODULES: tuple[str, ...] = ()
+
+    @classmethod
+    def forceable_steps(cls) -> list[str]:
+        """Every implemented stage can be (re)run on its own."""
+        return list(cls._IMPLEMENTED)
 
     def __init__(self, pairs: list | None = None, config=None):
         super().__init__(config=config)
@@ -416,6 +423,37 @@ class ISCE3_Base(LocalProcessor):
                           + (f", {min(len(cmds), max_concurrent)} at a time"
                              if len(cmds) > 1 else ""))
 
+        # Clamp BEFORE any manager is built: MAX_CONCURRENT is baked into each
+        # manager script, so clamping afterwards changed only the printed plan
+        # while the submitted managers still used the unclamped window.
+        #
+        # A manager counts against the same ceiling as its children, so the
+        # usable window is (limit - 1). Checked BEFORE submitting: exceeding it
+        # does not fail gracefully -- sbatch refuses the first child past the
+        # cap and the manager abandons the stage partway through.
+        part = self._stage_slurm_kwargs(per_step, plan[0][0]).get("partition")
+        limit, qos = qos_max_submit_jobs(part)
+        if limit is not None:
+            # Clamp to limit-2 rather than limit-1: one slot goes to the
+            # manager itself, and the second is headroom for the moment a
+            # chain fires, when the finishing manager and the next one both
+            # briefly exist. Running right at the ceiling makes that handover
+            # the thing that fails.
+            usable = max(1, limit - 2)
+            if max_concurrent > usable:
+                print(f"{Fore.YELLOW}[{tag}] --worker {max_concurrent} exceeds "
+                      f"what partition {part!r} allows: its QOS {qos!r} caps you "
+                      f"at {limit} SUBMITTED jobs. Reducing to {usable} "
+                      f"(leaving one slot for the manager and one for the "
+                      f"chain handover).{Style.RESET_ALL}")
+                print(f"{Fore.YELLOW}  The cap counts EVERY job you have queued, "
+                      f"not just this run -- lower --worker further if you have "
+                      f"others pending.{Style.RESET_ALL}")
+                max_concurrent = usable
+            else:
+                print(f"[{tag}] QOS {qos!r} on partition {part!r} allows {limit} "
+                      f"submitted job(s); using {max_concurrent} + 1 manager")
+
         if getattr(self.config, "dry_run", False):
             _print_plan()
             print(f"[{tag}] dry run -- nothing submitted, nothing written.")
@@ -487,33 +525,6 @@ class ISCE3_Base(LocalProcessor):
                 next_job_id_file=nxt_jobfile,
                 file_prefix=key, label=key,
             ))
-
-        # A manager counts against the same ceiling as its children, so the
-        # usable window is (limit - 1). Checked BEFORE submitting: exceeding it
-        # does not fail gracefully -- sbatch refuses the first child past the
-        # cap and the manager abandons the stage partway through.
-        part = self._stage_slurm_kwargs(per_step, plan[0][0]).get("partition")
-        limit, qos = qos_max_submit_jobs(part)
-        if limit is not None:
-            # Clamp to limit-2 rather than limit-1: one slot goes to the
-            # manager itself, and the second is headroom for the moment a
-            # chain fires, when the finishing manager and the next one both
-            # briefly exist. Running right at the ceiling makes that handover
-            # the thing that fails.
-            usable = max(1, limit - 2)
-            if max_concurrent > usable:
-                print(f"{Fore.YELLOW}[{tag}] --worker {max_concurrent} exceeds "
-                      f"what partition {part!r} allows: its QOS {qos!r} caps you "
-                      f"at {limit} SUBMITTED jobs. Reducing to {usable} "
-                      f"(leaving one slot for the manager and one for the "
-                      f"chain handover).{Style.RESET_ALL}")
-                print(f"{Fore.YELLOW}  The cap counts EVERY job you have queued, "
-                      f"not just this run -- lower --worker further if you have "
-                      f"others pending.{Style.RESET_ALL}")
-                max_concurrent = usable
-            else:
-                print(f"[{tag}] QOS {qos!r} on partition {part!r} allows {limit} "
-                      f"submitted job(s); using {max_concurrent} + 1 manager")
 
         _print_plan(scripts)
 
@@ -637,46 +648,60 @@ class ISCE3_Base(LocalProcessor):
         Local (non-HPC) runs are detached background processes tracked by
         ``executor.pid`` (written by _start_local_background /
         _reinvoke_via_container); HPC runs are manager/child SLURM jobs whose
-        names all start with ``b_``.
-        """
-        import signal
-        import subprocess
+        names all start with this workdir's ``_job_prefix()``.
 
-        ids = set()
+        Managers go first: a live manager keeps submitting children as slots
+        free up, so cancelling everything from one read of the queue can miss
+        a child submitted in between, which then runs with no manager. Only
+        once the managers are gone is the queue's child list final.
+        """
+        prefix = self._job_prefix()
+        managers: set[str] = set()
         for f in self._hpc_dir().rglob("chained_job_id.txt"):
             t = f.read_text().strip()
             if t.isdigit():
-                ids.add(t)
+                managers.add(t)
         for j in self.jobs.values():
             if j.get("manager_job_id"):
-                ids.add(str(j["manager_job_id"]))
+                managers.add(str(j["manager_job_id"]))
+        live = self._live_job_names()
+        managers |= {jid for jid, name in live.items()
+                     if name.startswith(prefix) and name.endswith("_mgr")}
         # Children are submitted by the manager at run time, so their ids are
         # only discoverable from the queue -- match on the job-name stem.
-        for jid, name in self._live_job_names().items():
-            if name.startswith(self._job_prefix()):
-                ids.add(str(jid))
-        if ids:
-            subprocess.run(["scancel", *sorted(ids)], text=True)
-            print(f"[{type(self).name}] cancelled {len(ids)} job(s): {' '.join(sorted(ids))}")
+        children = {jid for jid, name in live.items() if name.startswith(prefix)} - managers
+
+        if managers or children:
+            errors = []
+            if managers:
+                r = _runtime.scancel(sorted(managers))
+                if r.returncode != 0:
+                    errors.append(r.stderr.strip())
+                time.sleep(2)   # scancel returning != the manager has stopped
+                children |= {jid for jid, name in self._live_job_names().items()
+                             if name.startswith(prefix)} - managers
+            if children:
+                r = _runtime.scancel(sorted(children))
+                if r.returncode != 0:
+                    errors.append(r.stderr.strip())
+            for err in errors:
+                print(f"{Fore.RED}scancel error: {err}{Style.RESET_ALL}")
+            ids = sorted(managers) + sorted(children)
+            print(f"[{type(self).name}] cancelled {len(ids)} job(s): {' '.join(ids)}")
             return
 
         # No SLURM jobs on record: fall back to a local background executor.
-        pid_file = self._paths.executor_pid
-        if not pid_file.exists():
+        outcome, pid = _runtime.signal_executor(self._paths.executor_pid)
+        if outcome == "none":
             print(f"[{type(self).name}] no SLURM jobs or local executor to cancel.")
             return
-        try:
-            pid = int(pid_file.read_text().strip())
-        except ValueError:
-            pid_file.unlink(missing_ok=True)
+        if outcome == "stale":
             print(f"[{type(self).name}] stale executor.pid removed.")
             return
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        if outcome == "signalled":
             print(f"[{type(self).name}] sent SIGTERM to local executor (PID {pid}).")
-        except (ProcessLookupError, PermissionError):
+        else:
             print(f"[{type(self).name}] local executor already finished.")
-        pid_file.unlink(missing_ok=True)
         for s in self.STAGES:
             if self._get_status(s) == _RUNNING:
                 self._set_status(s, _FAILED)
@@ -785,65 +810,17 @@ class ISCE3_Base(LocalProcessor):
         self.save()
 
     def _start_local_background(self, stages: list[str], force: bool = False) -> None:
-        """Fork a detached process to run stages; parent returns immediately.
+        """Run stages in a detached background process; return immediately.
 
-        Skipped when re-invoked inside a container by _reinvoke_via_container:
-        that host-side call already forks and blocks on `docker run`/apptainer,
-        which is what provides the "return control to the user, keep running"
-        behavior. Forking again here would let the container's foreground
-        process (this one) exit right after the fork, and the container runtime
-        would tear the whole container down -- including this freshly-forked,
-        barely-started child -- as soon as its main process exits. Running
-        _run_stages directly keeps the container alive until the stages finish.
+        Inside a container run (see _reinvoke_via_container) the stages run in
+        the foreground instead -- see _runtime.in_container_child for why.
         """
-        pid_file = self._paths.executor_pid
-        log_file = self._paths.executor_log
-        if os.environ.get("INSARHUB_CONTAINER_CHILD"):
+        if _runtime.in_container_child():
             self._run_stages(stages, force=force)
             return
-        if os.name == "posix":
-            pid = os.fork()
-            if pid == 0:  # child — detach and run
-                try:
-                    os.setsid()
-                    # Redirect stdout/stderr FIRST, before any work, so a
-                    # failure lands in executor.log (os._exit below never
-                    # flushes Python's buffered stderr).
-                    #
-                    # dup2 onto the raw descriptors 1 and 2, NOT
-                    # sys.stdout.fileno(): sys.stdout is only guaranteed to be
-                    # a real file when nothing has replaced it, and
-                    # `sys.stdout.fileno()` raises io.UnsupportedOperation the
-                    # moment something has -- pytest's capture, Jupyter/Colab,
-                    # or any contextlib.redirect_stdout. That exception fired
-                    # inside the forked child before any stage ran, so the
-                    # executor died immediately and every stage sat at RUNNING
-                    # forever with only "local run failed: fileno" in the log.
-                    # In the child, fds 1/2 are still the inherited stdout and
-                    # stderr whatever the Python-level objects point at.
-                    with open(log_file, "w") as _lf:
-                        os.dup2(_lf.fileno(), 1)
-                        os.dup2(_lf.fileno(), 2)
-                    self._run_stages(stages, force=force)
-                except BaseException as exc:
-                    import traceback
-                    try:
-                        with open(log_file, "a") as _lf:
-                            _lf.write(f"\n[executor] local run failed: {exc}\n")
-                            traceback.print_exc(file=_lf)
-                            _lf.flush()
-                    except Exception:
-                        pass
-                finally:
-                    os._exit(0)
-            # parent
-            pid_file.write_text(str(pid))
-            print(f"{Fore.GREEN}Local executor running in background (PID {pid}).{Style.RESET_ALL}")
-            print(f"  log : {log_file}")
-            print(f"  Use 'refresh' to check status, 'cancel' to stop.")
-        else:
-            # Windows: no fork — run blocking
-            self._run_stages(stages, force=force)
+        _runtime.run_detached(lambda: self._run_stages(stages, force=force),
+                              log_file=self._paths.executor_log,
+                              pid_file=self._paths.executor_pid)
 
     def _reinvoke_via_container(self, steps: list[str] | None = None) -> None:
         """Re-run this same `insarhub processor ... submit` CLI call inside
@@ -855,115 +832,33 @@ class ISCE3_Base(LocalProcessor):
         so refresh()/retry()/cancel() need no container-awareness of their own:
         they just read the same status files this container-side process writes
         to the shared (bind-mounted) workdir.
+
+        If the container never gets off the ground, the container-side
+        insarhub never writes any stage status, so the target stages are
+        marked FAILED here -- otherwise refresh() would show them PENDING forever.
         """
-        import dataclasses
+        targets = list(steps or self._IMPLEMENTED)
 
-        from insarhub.utils.config_io import write_insarhub_config
-        from insarhub.utils.container import wrap_container_cmd
+        def fail_targets() -> None:
+            for st in targets:
+                if self._get_status(st) != _SUCCEEDED:
+                    self._set_status(st, _FAILED)
 
-        cfg_dict = {
-            f.name: getattr(self.config, f.name)
-            for f in dataclasses.fields(self.config)
-            if f.name not in ("container", "workdir", "saved_job_path")
-        }
-        write_insarhub_config(self.workdir, {
-            "processor": {"type": type(self).name, "config": cfg_dict}
-        })
+        def on_exit(rc: int, wrapped: str) -> None:
+            if rc == 0:
+                return
+            if os.name != "posix":
+                # Ran blocking: the caller is waiting on this very call.
+                raise RuntimeError(f"Container run failed (exit {rc}): {wrapped}")
+            print(f"\n[executor] container run failed: "
+                  f"{_runtime.describe_container_exit(rc, self.config.container)}")
+            fail_targets()
 
-        step_args = f" --step {' '.join(steps)}" if steps else ""
-
-        def _build_cli_cmd(host_pid: int | None = None) -> str:
-            # INSARHUB_CONTAINER_CHILD tells _start_local_background() (running
-            # inside the container) not to fork+detach again: this call already
-            # forks and blocks on `docker run`/apptainer below, so backgrounding
-            # is already handled at the host level -- see that method's docstring.
-            # INSARHUB_HOST_PID (only known once we're the forked child) is this
-            # host-side process's own PID, a real host-checkable liveness marker.
-            env_prefix = "INSARHUB_CONTAINER_CHILD=1"
-            if host_pid is not None:
-                env_prefix += f" INSARHUB_HOST_PID={host_pid}"
-            return (f"{env_prefix} insarhub processor "
-                    f"-N {type(self).name} -w {self.workdir} submit{step_args}")
-
-        log_file = self._paths.executor_log
-        pid_file = self._paths.executor_pid
         print(f"{Fore.CYAN}Re-invoking {type(self).name} inside container "
               f"{self.config.container}...{Fore.RESET}")
-        if os.name == "posix":
-            pid = os.fork()
-            if pid == 0:  # child — detach and run
-                try:
-                    os.setsid()
-                    own_pid = os.getpid()
-                    # Redirect stdout/stderr FIRST, before any work, so even a
-                    # failure in command construction lands in executor.log.
-                    # os._exit() below never flushes Python's buffered stderr,
-                    # so an uncaught exception here used to be silently lost,
-                    # leaving an empty executor.log and a "success" submit.
-                    with open(log_file, "w") as _lf:
-                        # dup2 onto raw fds 1/2, not sys.stdout.fileno() -- that raises
-                        # io.UnsupportedOperation whenever sys.stdout has been replaced
-                        # (pytest capture, Jupyter/Colab, contextlib.redirect_stdout),
-                        # killing the forked executor before any stage runs.
-                        os.dup2(_lf.fileno(), 1)
-                        os.dup2(_lf.fileno(), 2)
-                    cli_cmd = _build_cli_cmd(host_pid=own_pid)
-                    wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-                    result = subprocess.run(wrapped, shell=True)
-                    if result.returncode != 0:
-                        # `docker run` itself failed, so the container-side
-                        # insarhub never ran and never wrote any stage status.
-                        # Mark the target steps FAILED here so refresh() surfaces
-                        # the error instead of leaving them stuck PENDING forever.
-                        # Exit 127 is "command not found" (docker/apptainer not on
-                        # PATH), NOT a bad image -- a missing image is docker's
-                        # exit 125.
-                        if result.returncode == 127:
-                            detail = ("docker (or apptainer) not found on PATH "
-                                      "-- is the container runtime installed?")
-                        elif result.returncode == 125:
-                            detail = (f"image '{self.config.container}' missing "
-                                      "or misnamed -- check the name/tag")
-                        else:
-                            detail = f"exit {result.returncode}"
-                        print(f"\n[executor] container run failed: {detail}")
-                        target = steps or list(self._IMPLEMENTED)
-                        for st in target:
-                            if self._get_status(st) != _SUCCEEDED:
-                                self._set_status(st, _FAILED)
-                except BaseException as exc:
-                    import traceback
-                    try:
-                        with open(log_file, "a") as _lf:
-                            _lf.write(f"\n[executor] container run failed: {exc}\n")
-                            traceback.print_exc(file=_lf)
-                            _lf.flush()
-                    except Exception:
-                        pass
-                    # Same as above: don't leave the stages stuck PENDING when
-                    # the container never got off the ground.
-                    try:
-                        for st in (steps or list(self._IMPLEMENTED)):
-                            if self._get_status(st) != _SUCCEEDED:
-                                self._set_status(st, _FAILED)
-                    except Exception:
-                        pass
-                finally:
-                    os._exit(0)
-            # parent
-            pid_file.write_text(str(pid))
-            print(f"{Fore.GREEN}Container executor running in background (PID {pid}).{Style.RESET_ALL}")
-            print(f"  log : {log_file}")
-            print(f"  Use 'refresh' to check status, 'cancel' to stop.")
-        else:
-            # Windows: no fork — run blocking. No separate host PID to hand off
-            # either: this call itself is already the thing the user is waiting on.
-            cli_cmd = _build_cli_cmd()
-            wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-            result = subprocess.run(wrapped, shell=True)
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"Container run failed (exit {result.returncode}): {wrapped}")
+        step_args = f" --step {' '.join(steps)}" if steps else ""
+        _runtime.run_in_container(self, f"submit{step_args}",
+                                  on_exit=on_exit, on_error=fail_targets)
 
     def refresh(self, ls: str | bool | None = None) -> dict:
         """Coloured per-stage status table, matching ISCE2_S1's refresh.
@@ -1085,32 +980,8 @@ class ISCE3_Base(LocalProcessor):
                 print(f"  {len(mine)} job(s) live in SLURM")
         return self.jobs
 
-    @staticmethod
-    def _live_job_names() -> dict[str, str]:
-        """``{job_id: job_name}`` for this user's queued/running jobs.
-
-        NOT slurm_active_jobs(), which maps job id -> STATE. Both are dicts of
-        strings, so mistaking one for the other fails silently: a name check
-        against "PENDING"/"RUNNING" simply never matches, and every job looks
-        absent from the queue.
-        """
-        import subprocess
-
-        try:
-            p = subprocess.run(["squeue", "-h", "-u", os.environ.get("USER", ""),
-                                "-o", "%i %j"], text=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               timeout=20)
-            if p.returncode != 0:
-                return {}
-        except Exception:                                        # noqa: BLE001
-            return {}
-        out: dict[str, str] = {}
-        for line in p.stdout.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                out[parts[0].strip()] = parts[1].strip()
-        return out
+    # {job_id: job_name} from squeue; see slurm_manager.live_job_names.
+    _live_job_names = staticmethod(live_job_names)
 
     def _hpc_phase_dirs(self, stage: str) -> list[Path]:
         """HPC working dirs for a stage: ``hpc/<stage>`` plus ``hpc/<stage>__*``
@@ -1134,18 +1005,51 @@ class ISCE3_Base(LocalProcessor):
 
     def watch(self, refresh_interval: int = 30, *,
               interval: int | None = None) -> dict:
-        """Stages run in a detached background process, so this only reports
-        state; call it repeatedly to poll.
+        """Block until no stage is running, then return the job table.
 
-        Named ``refresh_interval`` to match Hyp3Base, ISCE2_Base and GMTSAR_S1.
-        It used to be ``interval``, which the CLI's watch dispatch did not pass
-        at all -- it forwarded refresh_interval/poll_interval only -- so
-        ``insarhub processor -N ISCE3_Burst watch --interval N`` silently used
-        the default. The old keyword is still accepted.
+        Used to run a single refresh() and return ("call it repeatedly to
+        poll"), unlike every other processor's watch -- so `insarhub processor
+        -N ISCE3_Burst watch` returned at once and a script running the
+        analyzer next found a half-processed stack.
+
+        Done means nothing is in flight: no stage RUNNING, no live background
+        executor and no SLURM job of this workdir in the queue. A stage still
+        PENDING after that was never started (or is waiting on inputs a later
+        submit provides), so waiting longer would never end.
+
+        ``interval`` is the old keyword, still accepted.
         """
+        import contextlib
+        import io
+
         if interval is not None:
             refresh_interval = interval
-        return self.refresh()
+        while True:
+            with contextlib.redirect_stdout(io.StringIO()):
+                jobs = self.refresh()
+            counts: dict[str, int] = {}
+            for j in jobs.values():
+                counts[j["status"]] = counts.get(j["status"], 0) + 1
+            print(f"[{time.strftime('%H:%M:%S')}] [{type(self).name}] "
+                  + "  ".join(f"{n} {st}" for st, n in sorted(counts.items())))
+            if not self._work_in_flight(jobs):
+                return jobs
+            time.sleep(refresh_interval)
+
+    def _work_in_flight(self, jobs: dict) -> bool:
+        if any(j["status"] == _RUNNING for j in jobs.values()):
+            return True
+        pid_file = self._paths.executor_pid
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), 0)
+                return True
+            except (ValueError, ProcessLookupError, PermissionError):
+                pass
+        if self._hpc_dir().is_dir():
+            prefix = self._job_prefix()
+            return any(n.startswith(prefix) for n in self._live_job_names().values())
+        return False
 
     def save(self) -> Path:
         import json

@@ -1,0 +1,364 @@
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/manager.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=i02-03_mgr
+#SBATCH --output=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/manager_%j.out
+#SBATCH --error=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/manager_%j.err
+#SBATCH --time=7-00:00:00
+#SBATCH --partition=long
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=1G
+#SBATCH --account=proj01
+
+set -o pipefail
+
+LOG_DIR="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group"
+SUBMITTED_FILE="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/submitted_child_jobs.txt"
+N_CMDS=3
+MAX_CONCURRENT=3
+SUBMIT_RETRY_SECS=30
+SUBMIT_MAX_RETRIES=240
+
+CHILD_SCRIPTS=(
+  "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0000.sbatch"
+  "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0001.sbatch"
+  "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0002.sbatch"
+)
+
+write_status() { echo "[$(date)] group status: $1"; }
+
+trap 'write_status "FAILED:manager killed"; exit 1' TERM INT
+
+echo "[$(date)] Manager: 3 commands, max_concurrent=3"
+write_status "RUNNING"
+> "$SUBMITTED_FILE"
+
+# sliding-window: build list of pending indices (skip already-done)
+PENDING_IDXS=()
+for (( i=0; i<3; i++ )); do
+    IDX=$(printf '%04d' $i)
+    if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+        echo "  cmd_${IDX} SKIPPED (already done)"
+    else
+        PENDING_IDXS+=($i)
+    fi
+done
+
+PENDING_PTR=0
+FAIL_COUNT=0
+declare -A JID_TO_IDX
+
+submit_one() {
+    local raw_idx=${PENDING_IDXS[$PENDING_PTR]}
+    local IDX; IDX=$(printf '%04d' $raw_idx)
+    local result rc attempt=0
+    while : ; do
+        result=$(sbatch "${CHILD_SCRIPTS[$raw_idx]}" 2>&1)
+        rc=$?
+        [[ $rc -eq 0 ]] && break
+        if [[ "$result" == *QOSMaxSubmitJobPerUserLimit* 
+           || "$result" == *AssocMaxSubmitJobLimit* 
+           || "$result" == *"job submit limit"* ]]; then
+            (( attempt++ ))
+            if (( attempt == 1 )); then
+                echo "  [$(date)] cmd_${IDX}: at the queue submit limit; waiting for slots (retrying every ${SUBMIT_RETRY_SECS}s)"
+            fi
+            if (( attempt > SUBMIT_MAX_RETRIES )); then
+                echo "  sbatch gave up on cmd_${IDX} after $attempt attempts: $result"
+                write_status "FAILED:submit limit persisted for cmd_${IDX}"
+                exit 1
+            fi
+            sleep "$SUBMIT_RETRY_SECS"
+            continue
+        fi
+        echo "  sbatch FAILED cmd_${IDX}: $result"
+        write_status "FAILED:sbatch failed for cmd_${IDX}"
+        exit 1
+    done
+    local JID; JID=$(echo "$result" | grep -oE '[0-9]+' | tail -1)
+    JID_TO_IDX[$JID]=$raw_idx
+    echo "$JID" >> "$SUBMITTED_FILE"
+    echo "  [$(date)] cmd_${IDX} -> job $JID"
+    (( PENDING_PTR++ ))
+}
+
+# fill initial window
+while [[ ${#JID_TO_IDX[@]} -lt MAX_CONCURRENT && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; do
+    submit_one
+done
+
+# poll: retire finished jobs, refill slot immediately
+while [[ ${#JID_TO_IDX[@]} -gt 0 ]]; do
+    sleep 30
+    for JID in "${!JID_TO_IDX[@]}"; do
+        squeue --noheader --jobs="$JID" 2>/dev/null | grep -q . && continue
+        raw_idx=${JID_TO_IDX[$JID]}
+        IDX=$(printf '%04d' $raw_idx)
+        if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+            echo "  [$(date)] cmd_${IDX} SUCCEEDED"
+        elif [[ -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then
+            echo "  [$(date)] cmd_${IDX} FAILED"
+            FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+        else
+            # No marker yet -- do NOT conclude failure here. squeue stops
+            # reporting a job the instant it leaves the queue, but the
+            # child's marker write may not be visible to this manager yet
+            # on a shared filesystem (metadata/attribute-cache lag).
+            # Observed for real: g_merge_0003 finished COMPLETED (exit 0:0)
+            # and left cmd_0003.done, yet the manager declared 'no marker'
+            # and failed the whole merge stage, because one false failure
+            # stops the FAIL_COUNT-gated refill below.
+            # Give the marker a grace period, then fall back to sacct,
+            # which is authoritative about how the job actually ended.
+            for _try in 1 2 3 4 5 6; do
+                sleep 5
+                if [[ -f "$LOG_DIR/cmd_${IDX}.done" || -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then break; fi
+            done
+            if [[ -f "$LOG_DIR/cmd_${IDX}.done" ]]; then
+                echo "  [$(date)] cmd_${IDX} SUCCEEDED (marker appeared late)"
+            elif [[ -f "$LOG_DIR/cmd_${IDX}.fail" ]]; then
+                echo "  [$(date)] cmd_${IDX} FAILED"
+                FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+            else
+                _ST=$(sacct -j "$JID" --noheader --format=State%20 2>/dev/null | head -1 | awk '{print $1}')
+                if [[ "$_ST" == "COMPLETED" ]]; then
+                    echo "  [$(date)] cmd_${IDX} SUCCEEDED (no marker; sacct=COMPLETED)"
+                    : > "$LOG_DIR/cmd_${IDX}.done"
+                else
+                    echo "WARNING: cmd_${IDX} no marker, sacct=${_ST:-unknown} — marking failed"
+                    echo "${_ST:-unknown}" > "$LOG_DIR/cmd_${IDX}.fail"
+                    FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+                fi
+            fi
+        fi
+        unset 'JID_TO_IDX[$JID]'
+        if [[ $FAIL_COUNT -eq 0 && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; then
+            submit_one
+        fi
+    done
+    echo "  [$(date)] running=${#JID_TO_IDX[@]} pending=$(( ${#PENDING_IDXS[@]} - PENDING_PTR ))"
+done
+
+if [[ $FAIL_COUNT -gt 0 ]]; then
+    write_status "FAILED:${FAIL_COUNT} command(s) failed"
+    exit 1
+fi
+write_status "SUCCEEDED"
+echo "[$(date)] group run_02_unpack_secondary_slc run_03_average_baseline completed."
+
+_next=$(sbatch "<TMP>/wd/isce/run_files/run_04_x_sbatch/manager.sbatch" 2>&1)
+if [[ $? -eq 0 ]]; then
+    _next_jid=$(echo "$_next" | grep -oE '[0-9]+' | tail -1)
+    echo "$_next_jid" > "<TMP>/wd/isce/run_files/run_04_x_logs/chained_job_id.txt"
+    echo "[$(date)] chained -> job $_next_jid"
+else
+    echo "[$(date)] chain sbatch FAILED: $_next"
+    exit 1
+fi
+exit 0
+
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/run_02_unpack_secondary_slc_commands.txt ===
+<PYTHON> SentinelWrapper.py -c run_02_unpack_secondary_slc_cfg_0
+<PYTHON> SentinelWrapper.py -c run_02_unpack_secondary_slc_cfg_1
+<PYTHON> SentinelWrapper.py -c run_02_unpack_secondary_slc_cfg_2
+
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/run_03_average_baseline_commands.txt ===
+<PYTHON> SentinelWrapper.py -c run_03_average_baseline_cfg_0
+<PYTHON> SentinelWrapper.py -c run_03_average_baseline_cfg_1
+<PYTHON> SentinelWrapper.py -c run_03_average_baseline_cfg_2
+
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0000.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=i02-03_0000
+#SBATCH --output=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0000_slurm_%j.out
+#SBATCH --error=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0000_slurm_%j.err
+#SBATCH --time=1-03:30:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --account=proj01
+
+set -eo pipefail
+set +u
+
+export PYTHONPATH='/opt/isce2/share/isce2:'
+export PATH='/opt/isce2/share/isce2/topsStack:/opt/isce2/bin:/usr/local/bin:/usr/bin:/bin'
+
+IDX="0000"
+LINE=1
+TASK_DONE="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0000.done"
+TASK_FAIL="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0000.fail"
+
+run_step() {
+    local step_name="$1" log_dir="$2" cmd_file="$3"
+    local done_file="$log_dir/cmd_${IDX}.done"
+    local fail_file="$log_dir/cmd_${IDX}.fail"
+    local log_file="$log_dir/cmd_${IDX}.log"
+    if [[ -f "$done_file" ]]; then
+        echo "  [$(date)] ${step_name} cmd_${IDX} already done, skipping"; return 0
+    fi
+    local cmd
+    cmd=$(sed -n "${LINE}p" "$cmd_file")
+    if [[ -z "${cmd:-}" ]]; then
+        echo "  No command at line ${LINE} in ${cmd_file}"
+        echo "1" > "$fail_file"; echo "1" > "$TASK_FAIL"; exit 1
+    fi
+    local _t0=$(date +%s)
+    echo "  [$(date)] START ${step_name} cmd_${IDX}"
+    local rc=0
+    eval "$cmd" > "$log_file" 2>&1 || rc=$?
+    local _elapsed=$(( $(date +%s) - _t0 ))
+    if [[ $rc -eq 0 ]]; then
+        touch "$done_file"; rm -f "$fail_file"
+        echo "  [$(date)] DONE  ${step_name} cmd_${IDX} elapsed=${_elapsed}s"
+    else
+        echo "$rc" > "$fail_file"
+        echo "$rc" > "$TASK_FAIL"
+        echo "  [$(date)] FAIL  ${step_name} cmd_${IDX} elapsed=${_elapsed}s rc=$rc"
+        exit $rc
+    fi
+}
+
+_task_t0=$(date +%s)
+echo "[$(date)] START group task 0000: run_02_unpack_secondary_slc run_03_average_baseline"
+
+run_step "run_02_unpack_secondary_slc" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_02_unpack_secondary_slc_commands.txt"
+run_step "run_03_average_baseline" "<TMP>/wd/isce/run_files/run_03_average_baseline_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_03_average_baseline_commands.txt"
+
+touch "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0000.done"
+_task_elapsed=$(( $(date +%s) - _task_t0 ))
+echo "[$(date)] DONE  group task 0000 total elapsed=${_task_elapsed}s"
+exit 0
+
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0001.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=i02-03_0001
+#SBATCH --output=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0001_slurm_%j.out
+#SBATCH --error=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0001_slurm_%j.err
+#SBATCH --time=1-03:30:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --account=proj01
+
+set -eo pipefail
+set +u
+
+export PYTHONPATH='/opt/isce2/share/isce2:'
+export PATH='/opt/isce2/share/isce2/topsStack:/opt/isce2/bin:/usr/local/bin:/usr/bin:/bin'
+
+IDX="0001"
+LINE=2
+TASK_DONE="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0001.done"
+TASK_FAIL="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0001.fail"
+
+run_step() {
+    local step_name="$1" log_dir="$2" cmd_file="$3"
+    local done_file="$log_dir/cmd_${IDX}.done"
+    local fail_file="$log_dir/cmd_${IDX}.fail"
+    local log_file="$log_dir/cmd_${IDX}.log"
+    if [[ -f "$done_file" ]]; then
+        echo "  [$(date)] ${step_name} cmd_${IDX} already done, skipping"; return 0
+    fi
+    local cmd
+    cmd=$(sed -n "${LINE}p" "$cmd_file")
+    if [[ -z "${cmd:-}" ]]; then
+        echo "  No command at line ${LINE} in ${cmd_file}"
+        echo "1" > "$fail_file"; echo "1" > "$TASK_FAIL"; exit 1
+    fi
+    local _t0=$(date +%s)
+    echo "  [$(date)] START ${step_name} cmd_${IDX}"
+    local rc=0
+    eval "$cmd" > "$log_file" 2>&1 || rc=$?
+    local _elapsed=$(( $(date +%s) - _t0 ))
+    if [[ $rc -eq 0 ]]; then
+        touch "$done_file"; rm -f "$fail_file"
+        echo "  [$(date)] DONE  ${step_name} cmd_${IDX} elapsed=${_elapsed}s"
+    else
+        echo "$rc" > "$fail_file"
+        echo "$rc" > "$TASK_FAIL"
+        echo "  [$(date)] FAIL  ${step_name} cmd_${IDX} elapsed=${_elapsed}s rc=$rc"
+        exit $rc
+    fi
+}
+
+_task_t0=$(date +%s)
+echo "[$(date)] START group task 0001: run_02_unpack_secondary_slc run_03_average_baseline"
+
+run_step "run_02_unpack_secondary_slc" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_02_unpack_secondary_slc_commands.txt"
+run_step "run_03_average_baseline" "<TMP>/wd/isce/run_files/run_03_average_baseline_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_03_average_baseline_commands.txt"
+
+touch "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0001.done"
+_task_elapsed=$(( $(date +%s) - _task_t0 ))
+echo "[$(date)] DONE  group task 0001 total elapsed=${_task_elapsed}s"
+exit 0
+
+=== wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0002.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=i02-03_0002
+#SBATCH --output=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0002_slurm_%j.out
+#SBATCH --error=<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/task_0002_slurm_%j.err
+#SBATCH --time=1-03:30:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --account=proj01
+
+set -eo pipefail
+set +u
+
+export PYTHONPATH='/opt/isce2/share/isce2:'
+export PATH='/opt/isce2/share/isce2/topsStack:/opt/isce2/bin:/usr/local/bin:/usr/bin:/bin'
+
+IDX="0002"
+LINE=3
+TASK_DONE="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0002.done"
+TASK_FAIL="<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0002.fail"
+
+run_step() {
+    local step_name="$1" log_dir="$2" cmd_file="$3"
+    local done_file="$log_dir/cmd_${IDX}.done"
+    local fail_file="$log_dir/cmd_${IDX}.fail"
+    local log_file="$log_dir/cmd_${IDX}.log"
+    if [[ -f "$done_file" ]]; then
+        echo "  [$(date)] ${step_name} cmd_${IDX} already done, skipping"; return 0
+    fi
+    local cmd
+    cmd=$(sed -n "${LINE}p" "$cmd_file")
+    if [[ -z "${cmd:-}" ]]; then
+        echo "  No command at line ${LINE} in ${cmd_file}"
+        echo "1" > "$fail_file"; echo "1" > "$TASK_FAIL"; exit 1
+    fi
+    local _t0=$(date +%s)
+    echo "  [$(date)] START ${step_name} cmd_${IDX}"
+    local rc=0
+    eval "$cmd" > "$log_file" 2>&1 || rc=$?
+    local _elapsed=$(( $(date +%s) - _t0 ))
+    if [[ $rc -eq 0 ]]; then
+        touch "$done_file"; rm -f "$fail_file"
+        echo "  [$(date)] DONE  ${step_name} cmd_${IDX} elapsed=${_elapsed}s"
+    else
+        echo "$rc" > "$fail_file"
+        echo "$rc" > "$TASK_FAIL"
+        echo "  [$(date)] FAIL  ${step_name} cmd_${IDX} elapsed=${_elapsed}s rc=$rc"
+        exit $rc
+    fi
+}
+
+_task_t0=$(date +%s)
+echo "[$(date)] START group task 0002: run_02_unpack_secondary_slc run_03_average_baseline"
+
+run_step "run_02_unpack_secondary_slc" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_02_unpack_secondary_slc_commands.txt"
+run_step "run_03_average_baseline" "<TMP>/wd/isce/run_files/run_03_average_baseline_logs" "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/run_03_average_baseline_commands.txt"
+
+touch "<TMP>/wd/isce/run_files/run_02_unpack_secondary_slc_group/cmd_0002.done"
+_task_elapsed=$(( $(date +%s) - _task_t0 ))
+echo "[$(date)] DONE  group task 0002 total elapsed=${_task_elapsed}s"
+exit 0

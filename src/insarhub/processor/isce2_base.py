@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -28,9 +27,10 @@ from pathlib import Path
 from colorama import Fore, Style
 
 from insarhub.core import LocalProcessor
+from insarhub.processor import _runtime
 from insarhub.config.paths import ISCEPaths
 from insarhub.utils.tool import Slurmjob_Config
-from insarhub.utils.slurm_manager import build_cmd_sbatch_script, build_sliding_window_manager, chain_submit_lines, manager_walltime, MANAGER_CPUS_PER_TASK, MANAGER_MEM, SLURM_DEAD_STATES, slurm_active_jobs, slurm_job_states
+from insarhub.utils.slurm_manager import build_cmd_sbatch_script, build_sliding_window_manager, format_walltime, SLURM_DEAD_STATES, slurm_active_jobs, slurm_job_states, walltime_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +149,18 @@ class ISCE2_Base(LocalProcessor):
 
     JOBS_FILE = JOBS_FILE  # "isce_jobs.json" -- module constant, exposed for cli/main.py
     JOBS_SUBDIR = "isce"   # matches ISCEPaths(workdir).isce_dir
+    SBATCH_DEFAULT_TEMPLATE = _SBATCH_DEFAULT_TEMPLATE  # stackSentinel's "01".."17"
+
+    @classmethod
+    def forceable_steps(cls) -> list[str]:
+        """stackSentinel's run-file names, e.g. ``run_03_average_baseline``.
+
+        "17" is the SBAS analyzer step and "manager" a manager-config key;
+        neither is a processor step.
+        """
+        return [f"run_{num}_{label}"
+                for num, label in _SBATCH_DEFAULT_TEMPLATE["_steps"].items()
+                if num not in ("17", "manager")]
 
     def __init__(self, config):
         super().__init__(config)
@@ -277,26 +289,6 @@ class ISCE2_Base(LocalProcessor):
             file_prefix=step, label=step,
         )
 
-    @staticmethod
-    def _parse_time_secs(t: str) -> int:
-        """Parse SLURM time string (HH:MM:SS, MM:SS, or integer minutes) → seconds."""
-        t = str(t).strip()
-        parts = t.split(":")
-        try:
-            if len(parts) == 3:
-                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-            if len(parts) == 2:
-                return int(parts[0]) * 60 + int(parts[1])
-            return int(parts[0]) * 60
-        except ValueError:
-            return 0
-
-    @staticmethod
-    def _fmt_secs(s: int) -> str:
-        h, rem = divmod(s, 3600)
-        m, sec = divmod(rem, 60)
-        return f"{h:02d}:{m:02d}:{sec:02d}"
-
     def _dry_run_path_checks(self) -> bool:
         """Print path validation table. Returns True if all required paths OK."""
         cfg = self.config
@@ -340,7 +332,7 @@ class ISCE2_Base(LocalProcessor):
 
         # ── Per-step table ────────────────────────────────────────────────────
         print(f"\n{B}{'─'*60}{E}")
-        print(f"{B}  {'STEP':<44} {'JOBS':>5}  {'TIME':>9}  {'CPUS':>5}  {'MEM':>6}{E}")
+        print(f"{B}  {'STEP':<44} {'JOBS':>5}  {'TIME':>10}  {'CPUS':>5}  {'MEM':>6}{E}")
         print(f"{'─'*60}")
 
         total_jobs = 0
@@ -359,7 +351,7 @@ class ISCE2_Base(LocalProcessor):
             cpus   = step_cfg.get("cpus_per_task", "?")
             mem    = step_cfg.get("mem",            "?")
 
-            secs = self._parse_time_secs(t_str)
+            secs = walltime_seconds(t_str) or 0
             total_secs += secs
             total_jobs += n_cmds
 
@@ -375,13 +367,13 @@ class ISCE2_Base(LocalProcessor):
                 pass
 
             flag = f"  {W}⚠ {', '.join(step_issues)}{E}" if step_issues else ""
-            print(f"  {step:<44} {n_cmds:>5}  {t_str:>9}  {str(cpus):>5}  {str(mem):>6}{flag}")
+            print(f"  {step:<44} {n_cmds:>5}  {t_str:>10}  {str(cpus):>5}  {str(mem):>6}{flag}")
 
         # ── Totals ────────────────────────────────────────────────────────────
         print(f"{'─'*60}")
-        print(f"  {'TOTAL':<44} {total_jobs:>5}  {self._fmt_secs(total_secs):>9}")
+        print(f"  {'TOTAL':<44} {total_jobs:>5}  {format_walltime(total_secs):>10}")
         print(f"\n  Steps run sequentially; commands within each step run in parallel.")
-        print(f"  {B}Estimated wall time ≈ {self._fmt_secs(total_secs)}{E}  "
+        print(f"  {B}Estimated wall time ≈ {format_walltime(total_secs)}{E}  "
               f"(sum of per-step time limits)")
 
         if issues:
@@ -733,39 +725,12 @@ class ISCE2_Base(LocalProcessor):
                 self._parse_mem_mb(cfg.get("mem", "4G")),
             ))
         # task runs all steps sequentially — walltime = sum of per-step times
-        total_seconds = sum(self._parse_time_s(c.get("time", "02:00:00")) for c in step_cfgs)
-        result["time"] = self._fmt_time_s(total_seconds)
+        # An unparseable time counts as the 2h default rather than zero, so a
+        # typo in one step cannot shrink the whole group's walltime.
+        secs = [walltime_seconds(c.get("time", "02:00:00")) for c in step_cfgs]
+        total_seconds = sum(7200 if t is None else t for t in secs)
+        result["time"] = format_walltime(total_seconds)
         return result
-
-    @staticmethod
-    def _parse_time_s(t: str) -> int:
-        """Parse HH:MM:SS or D-HH:MM:SS → total seconds."""
-        t = t.strip()
-        days = 0
-        if "-" in t:
-            d, t = t.split("-", 1)
-            days = int(d)
-        parts = t.split(":")
-        try:
-            if len(parts) == 3:
-                h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
-            elif len(parts) == 2:
-                h, m, s = 0, int(parts[0]), int(parts[1])  # SLURM MM:SS
-            else:
-                h, m, s = 0, int(parts[0]), 0  # minutes only
-        except (ValueError, IndexError):
-            return 7200  # default 2h on parse error
-        return days * 86400 + h * 3600 + m * 60 + s
-
-    @staticmethod
-    def _fmt_time_s(seconds: int) -> str:
-        """Format total seconds → HH:MM:SS (or D-HH:MM:SS if ≥ 1 day)."""
-        d, rem = divmod(seconds, 86400)
-        h, rem = divmod(rem, 3600)
-        m, s   = divmod(rem, 60)
-        if d:
-            return f"{d}-{h:02d}:{m:02d}:{s:02d}"
-        return f"{h:02d}:{m:02d}:{s:02d}"
 
     def _group_steps(self, pending_steps: list[str]) -> list[list[str]]:
         """Partition pending steps into groups of consecutive steps with equal command counts.
@@ -933,8 +898,11 @@ class ISCE2_Base(LocalProcessor):
                 "    fi",
                 '    local _t0=$(date +%s)',
                 '    echo "  [$(date)] START ${step_name} cmd_${IDX}"',
-                '    eval "$cmd" > "$log_file" 2>&1',
-                "    local rc=$?",
+                # `|| rc=$?`, not a bare eval: under `set -e` a failing
+                # command exits the whole task right here, before the .fail
+                # markers below are written, losing which command failed.
+                "    local rc=0",
+                '    eval "$cmd" > "$log_file" 2>&1 || rc=$?',
                 '    local _elapsed=$(( $(date +%s) - _t0 ))',
                 '    if [[ $rc -eq 0 ]]; then',
                 '        touch "$done_file"; rm -f "$fail_file"',
@@ -965,124 +933,25 @@ class ISCE2_Base(LocalProcessor):
             task_script.write_text("\n".join(tlines) + "\n")
             task_script.chmod(0o755)
 
-        # ── Generate manager script ───────────────────────────────────────────
-        # Same fixed sizing as every other job manager (see slurm_manager's
-        # MANAGER_* constants / manager_walltime): one idle core supervising
-        # child jobs, on whichever partition sbatch_options.json's "manager"
-        # entry names, for the longest that partition permits.
-        _mgr_kwargs = {k: v for k, v in merged_cfg.items()
-                       if k in _slurm_fields and k not in _skip_all
-                       and k not in ("time", "cpus_per_task", "mem", "ntasks", "nodes")}
-        _mgr_part = _manager_partition(self.config.sbatch_options_per_step or {})
-        if _mgr_part:
-            _mgr_kwargs["partition"] = _mgr_part
-        mgr_cfg = Slurmjob_Config(
-            job_name=f"i{self._group_tag(group_steps)}_grp",
-            output_file=str(task_dir / "manager_%j.out"),
-            error_file=str(task_dir  / "manager_%j.err"),
-            time=manager_walltime(_mgr_kwargs.get("partition")),
-            ntasks=1,
-            cpus_per_task=MANAGER_CPUS_PER_TASK,
-            mem=MANAGER_MEM,
-            nodes=1,
-            **_mgr_kwargs,
+        # ── Manager: the shared sliding window, over the task scripts above ───
+        # Same loop and fixed sizing as every other job manager, so the group
+        # path gets the queue-limit backoff and the late-marker grace period
+        # (and sacct fallback) it previously lacked. Status stays as before:
+        # refresh() derives each grouped step's status from its own .done
+        # markers, so the manager's write_status only reports to its own log.
+        return build_sliding_window_manager(
+            job_name_base=f"i{self._group_tag(group_steps)}",
+            commands=None, n_children=n_cmds,
+            log_dir=task_dir, sbatch_dir=task_dir,
+            max_concurrent=max_concurrent,
+            slurm_kwargs={k: v for k, v in merged_cfg.items()
+                          if k in _slurm_fields and k not in _skip_all},
+            env_lines=[],
+            write_status_fn='write_status() { echo "[$(date)] group status: $1"; }',
+            manager_partition=_manager_partition(self.config.sbatch_options_per_step or {}),
+            next_manager_script=next_manager_script, next_job_id_file=next_job_id_file,
+            file_prefix="task", label=f"group {' '.join(group_steps)}",
         )
-
-        child_entries = [f'  "{task_dir}/task_{i:04d}.sbatch"' for i in range(n_cmds)]
-
-        mlines = ["#!/bin/bash"]
-        mlines += mgr_cfg.to_header_lines()
-        mlines += [
-            "",
-            "set -o pipefail",
-            "",
-            f'TASK_DIR="{task_dir}"',
-            f'N_CMDS={n_cmds}',
-            f'MAX_CONCURRENT={max_concurrent}',
-            "",
-            "CHILD_SCRIPTS=(",
-        ] + child_entries + [
-            ")",
-            "",
-            'SUBMITTED_FILE="$TASK_DIR/submitted_child_jobs.txt"',
-            '> "$SUBMITTED_FILE"',
-            "",
-            f'echo "[$(date)] Group manager: {n_cmds} tasks, max_concurrent={max_concurrent}"',
-            f'echo "  Steps: {" ".join(group_steps)}"',
-            "",
-            "# sliding-window: build pending list (skip already-done tasks)",
-            "PENDING_IDXS=()",
-            f"for (( i=0; i<{n_cmds}; i++ )); do",
-            "    IDX=$(printf '%04d' $i)",
-            '    if [[ -f "$TASK_DIR/cmd_${IDX}.done" ]]; then',
-            '        echo "  task_${IDX} SKIPPED (already done)"',
-            "    else",
-            "        PENDING_IDXS+=($i)",
-            "    fi",
-            "done",
-            "",
-            "PENDING_PTR=0",
-            "FAIL_COUNT=0",
-            "declare -A JID_TO_IDX",
-            "",
-            "submit_one() {",
-            "    local raw_idx=${PENDING_IDXS[$PENDING_PTR]}",
-            "    local IDX; IDX=$(printf '%04d' $raw_idx)",
-            '    local result; result=$(sbatch "${CHILD_SCRIPTS[$raw_idx]}" 2>&1)',
-            "    local rc=$?",
-            "    if [[ $rc -ne 0 ]]; then",
-            '        echo "  sbatch FAILED task_${IDX}: $result"; exit 1',
-            "    fi",
-            "    local JID; JID=$(echo \"$result\" | grep -oE '[0-9]+' | tail -1)",
-            '    JID_TO_IDX[$JID]=$raw_idx',
-            '    echo "$JID" >> "$SUBMITTED_FILE"',
-            '    echo "  [$(date)] task_${IDX} -> job $JID"',
-            "    (( PENDING_PTR++ ))",
-            "}",
-            "",
-            "# fill initial window",
-            "while [[ ${#JID_TO_IDX[@]} -lt MAX_CONCURRENT && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; do",
-            "    submit_one",
-            "done",
-            "",
-            "# poll: retire finished tasks, refill slot immediately",
-            "while [[ ${#JID_TO_IDX[@]} -gt 0 ]]; do",
-            "    sleep 30",
-            "    for JID in \"${!JID_TO_IDX[@]}\"; do",
-            "        squeue --noheader --jobs=\"$JID\" 2>/dev/null | grep -q . && continue",
-            "        raw_idx=${JID_TO_IDX[$JID]}",
-            "        IDX=$(printf '%04d' $raw_idx)",
-            '        if [[ -f "$TASK_DIR/cmd_${IDX}.done" ]]; then',
-            '            echo "  [$(date)] task_${IDX} SUCCEEDED"',
-            '        elif [[ -f "$TASK_DIR/cmd_${IDX}.fail" ]]; then',
-            '            echo "  [$(date)] task_${IDX} FAILED"',
-            "            FAIL_COUNT=$(( FAIL_COUNT + 1 ))",
-            "        else",
-            '            echo "WARNING: task_${IDX} no marker — marking failed"',
-            '            echo "unknown" > "$TASK_DIR/cmd_${IDX}.fail"',
-            "            FAIL_COUNT=$(( FAIL_COUNT + 1 ))",
-            "        fi",
-            "        unset 'JID_TO_IDX[$JID]'",
-            "        if [[ $FAIL_COUNT -eq 0 && $PENDING_PTR -lt ${#PENDING_IDXS[@]} ]]; then",
-            "            submit_one",
-            "        fi",
-            "    done",
-            "    echo \"  [$(date)] running=${#JID_TO_IDX[@]} pending=$(( ${#PENDING_IDXS[@]} - PENDING_PTR ))\"",
-            "done",
-            "",
-            "if [[ $FAIL_COUNT -gt 0 ]]; then",
-            '    echo "[$(date)] $FAIL_COUNT task(s) failed. Aborting."',
-            "    exit 1",
-            "fi",
-            f'echo "[$(date)] All {n_cmds} group tasks done."',
-        ]
-        mlines += chain_submit_lines(next_manager_script, next_job_id_file)
-        mlines += ["exit 0"]
-
-        manager_script = task_dir / "manager.sbatch"
-        manager_script.write_text("\n".join(mlines) + "\n")
-        manager_script.chmod(0o755)
-        return manager_script
 
     def _run_step(self, script: Path, log_dir: Path) -> bool:
         """Execute all commands in a run script in parallel, return True if all pass."""
@@ -1434,151 +1303,36 @@ class ISCE2_Base(LocalProcessor):
 
     def _reinvoke_via_container(self, action: str, steps: list[str] | None = None) -> None:
         """Re-run this same `insarhub processor ... {action}` CLI call inside
-        self.config.container instead of on the host.
+        self.config.container instead of on the host, detached in the background.
 
         The container image is expected to have `insarhub` (plus ISCE2/topsStack)
         installed — the container-side process runs the identical InSARHub code,
         so refresh()/retry()/cancel() need no container-awareness of their own:
         they just read the same status files this container-side process writes
-        to the shared (bind-mounted) workdir.
+        to the shared (bind-mounted) workdir. The forked host process's PID goes
+        in as INSARHUB_HOST_PID, a liveness marker _step_executor can record
+        instead of a container-namespace PID meaningless from the host.
         """
-        import dataclasses
-
-        from insarhub.utils.config_io import write_insarhub_config
-        from insarhub.utils.container import wrap_container_cmd
-
-        cfg_dict = {
-            f.name: getattr(self.config, f.name)
-            for f in dataclasses.fields(self.config)
-            if f.name not in ("container", "workdir", "saved_job_path")
-        }
-        write_insarhub_config(self.workdir, {
-            "processor": {"type": type(self).name, "config": cfg_dict}
-        })
-
-        step_args = f" --step {' '.join(steps)}" if steps else ""
-
-        def _build_cli_cmd(host_pid: int | None = None) -> str:
-            # INSARHUB_CONTAINER_CHILD tells _start_local_background() (running
-            # inside the container) not to fork+detach again: this call already
-            # forks and blocks on `docker run` below, so backgrounding is
-            # already handled at the host level -- see that method's docstring.
-            # INSARHUB_HOST_PID (only known once we're the forked child, after
-            # os.fork()) is this host-side process's own PID -- a real,
-            # host-checkable liveness marker for _step_executor to record
-            # instead of a container-namespace PID that's meaningless from the
-            # host's side (see _step_executor's comment for why).
-            env_prefix = "INSARHUB_CONTAINER_CHILD=1"
-            if host_pid is not None:
-                env_prefix += f" INSARHUB_HOST_PID={host_pid}"
-            return (f"{env_prefix} insarhub processor "
-                    f"-N {type(self).name} -w {self.workdir} {action}{step_args}")
-
         self._run_files_dir.mkdir(parents=True, exist_ok=True)
         self.isce_dir.mkdir(parents=True, exist_ok=True)
-        log_file = self._paths.executor_log
-        pid_file = self._paths.executor_pid
-        if os.name == "posix":
-            pid = os.fork()
-            if pid == 0:  # child — detach and run
-                try:
-                    os.setsid()
-                    own_pid = os.getpid()
-                    # Redirect stdout/stderr FIRST, before any work, so even a
-                    # failure in command construction lands in executor.log.
-                    # os._exit() below never flushes Python's buffered stderr,
-                    # so an uncaught exception here used to be silently lost,
-                    # leaving an empty executor.log and a "success" submit.
-                    with open(log_file, "w") as _lf:
-                        # dup2 onto raw fds 1/2, not sys.stdout.fileno() -- that raises
-                        # io.UnsupportedOperation whenever sys.stdout has been replaced
-                        # (pytest capture, Jupyter/Colab, contextlib.redirect_stdout),
-                        # killing the forked executor before any stage runs.
-                        os.dup2(_lf.fileno(), 1)
-                        os.dup2(_lf.fileno(), 2)
-                    cli_cmd = _build_cli_cmd(host_pid=own_pid)
-                    wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-                    subprocess.run(wrapped, shell=True)
-                except BaseException as exc:
-                    import traceback
-                    try:
-                        with open(log_file, "a") as _lf:
-                            _lf.write(f"\n[executor] container run failed: {exc}\n")
-                            traceback.print_exc(file=_lf)
-                            _lf.flush()
-                    except Exception:
-                        pass
-                finally:
-                    os._exit(0)
-            # parent
-            pid_file.write_text(str(pid))
-            print(f"{Fore.GREEN}Container executor running in background (PID {pid}).{Style.RESET_ALL}")
-            print(f"  log : {log_file}")
-            print(f"  Use 'refresh' to check status, 'cancel' to stop.")
-        else:
-            # Windows: no fork — run blocking. No separate host PID to hand
-            # off either: this call itself is already the thing the user is
-            # waiting on, so a container-namespace PID recorded inside never
-            # gets checked against a *different*, already-returned host process.
-            cli_cmd = _build_cli_cmd()
-            wrapped = wrap_container_cmd(self.config.container, cli_cmd, self.workdir)
-            subprocess.run(wrapped, shell=True)
+        step_args = f" --step {' '.join(steps)}" if steps else ""
+        _runtime.run_in_container(self, f"{action}{step_args}")
 
     # ── Background local execution ────────────────────────────────────────────
 
     def _start_local_background(self, pending_steps: list[str]) -> None:
-        """Fork a detached process to run steps; parent returns immediately.
+        """Run steps in a detached background process; return immediately.
 
-        Skipped when re-invoked inside a container by _reinvoke_via_container:
-        that host-side call already forks and blocks on `docker run`, which is
-        what provides the "return control to the user, keep running" behavior.
-        Forking *again* here would let the container's own foreground process
-        (this one) exit right after the fork, and `docker run --rm` tears the
-        whole container down -- including this freshly-forked, barely-started
-        child -- as soon as its main process exits. Running _step_executor
-        directly instead keeps the container alive until the steps finish.
+        Inside a container run (see _reinvoke_via_container) the steps run in
+        the foreground instead -- see _runtime.in_container_child for why.
         """
         self.isce_dir.mkdir(parents=True, exist_ok=True)
-        pid_file = self._paths.executor_pid
-        log_file = self._paths.executor_log
-        if os.environ.get("INSARHUB_CONTAINER_CHILD"):
+        if _runtime.in_container_child():
             self._step_executor(pending_steps)
             return
-        if os.name == "posix":
-            pid = os.fork()
-            if pid == 0:  # child — detach and run
-                try:
-                    os.setsid()
-                    # Redirect stdout/stderr FIRST, before any work, so a
-                    # failure lands in executor.log (os._exit below never
-                    # flushes Python's buffered stderr).
-                    with open(log_file, "w") as _lf:
-                        # dup2 onto raw fds 1/2, not sys.stdout.fileno() -- that raises
-                        # io.UnsupportedOperation whenever sys.stdout has been replaced
-                        # (pytest capture, Jupyter/Colab, contextlib.redirect_stdout),
-                        # killing the forked executor before any stage runs.
-                        os.dup2(_lf.fileno(), 1)
-                        os.dup2(_lf.fileno(), 2)
-                    self._step_executor(pending_steps)
-                except BaseException as exc:
-                    import traceback
-                    try:
-                        with open(log_file, "a") as _lf:
-                            _lf.write(f"\n[executor] local run failed: {exc}\n")
-                            traceback.print_exc(file=_lf)
-                            _lf.flush()
-                    except Exception:
-                        pass
-                finally:
-                    os._exit(0)
-            # parent
-            pid_file.write_text(str(pid))
-            print(f"{Fore.GREEN}Local executor running in background (PID {pid}).{Style.RESET_ALL}")
-            print(f"  log : {log_file}")
-            print(f"  Use 'refresh' to check status, 'cancel' to stop.")
-        else:
-            # Windows: no fork — run blocking
-            self._step_executor(pending_steps)
+        _runtime.run_detached(lambda: self._step_executor(pending_steps),
+                              log_file=self._paths.executor_log,
+                              pid_file=self._paths.executor_pid)
 
     # ── Cancel ────────────────────────────────────────────────────────────────
 
@@ -1593,52 +1347,73 @@ class ISCE2_Base(LocalProcessor):
             for meta in self.jobs.values()
         )
         if getattr(self.config, "hpc_mode", False) or _has_slurm_ids:
-            all_ids: list[str] = []
-            for meta in self.jobs.values():
-                ids = meta.get("slurm_job_ids") or (
-                    [meta["slurm_job_id"]] if meta.get("slurm_job_id") else []
-                )
-                all_ids.extend(ids)
-                # Cancel child jobs already submitted by a running manager/group-manager
-                if meta.get("hpc_manager"):
-                    child_file = Path(meta.get("log_dir", "")) / "submitted_child_jobs.txt"
-                    if child_file.exists():
-                        all_ids.extend(
-                            l.strip() for l in child_file.read_text().splitlines() if l.strip()
-                        )
-                if meta.get("hpc_array"):
-                    child_file = Path(meta.get("group_task_dir", "")) / "submitted_child_jobs.txt"
-                    if child_file.exists():
-                        all_ids.extend(
-                            l.strip() for l in child_file.read_text().splitlines() if l.strip()
-                        )
-            valid_ids = [jid for jid in all_ids if jid and jid != "unknown"]
-            if not valid_ids:
+            def _ids_in(path: Path) -> list[str]:
+                if not path.is_file():
+                    return []
+                return [l.strip() for l in path.read_text().splitlines()
+                        if l.strip() and l.strip() != "unknown"]
+
+            def _manager_ids() -> list[str]:
+                ids: list[str] = []
+                for meta in self.jobs.values():
+                    ids += meta.get("slurm_job_ids") or (
+                        [meta["slurm_job_id"]] if meta.get("slurm_job_id") else [])
+                    # A chained manager is submitted by the previous one, so its
+                    # id is only on disk until refresh() copies it into the job.
+                    if meta.get("job_id_file"):
+                        ids += _ids_in(Path(meta["job_id_file"]))
+                return list(dict.fromkeys(j for j in ids if j and j != "unknown"))
+
+            def _child_ids() -> list[str]:
+                ids: list[str] = []
+                for meta in self.jobs.values():
+                    if meta.get("hpc_manager"):
+                        ids += _ids_in(Path(meta.get("log_dir", "")) / "submitted_child_jobs.txt")
+                    if meta.get("hpc_array"):
+                        ids += _ids_in(Path(meta.get("group_task_dir", "")) / "submitted_child_jobs.txt")
+                return list(dict.fromkeys(ids))
+
+            # Managers first: a live manager keeps submitting children as slots
+            # free up, so cancelling from one up-front read of the child list
+            # left anything submitted in between running with no manager.
+            # Only once the managers are gone is the child list final.
+            managers = _manager_ids()
+            if not managers and not _child_ids():
                 print(f"{Fore.YELLOW}No SLURM job IDs found.{Style.RESET_ALL}")
                 return
-            result = subprocess.run(["scancel"] + valid_ids, capture_output=True, text=True)
-            if result.returncode == 0:
-                print(f"{Fore.GREEN}[{type(self).name}] cancelled {len(valid_ids)} job(s).{Style.RESET_ALL}")
-            else:
-                print(f"{Fore.RED}scancel error: {result.stderr.strip()}{Style.RESET_ALL}")
+            errors: list[str] = []
+            if managers:
+                r = _runtime.scancel(managers)
+                if r.returncode != 0:
+                    errors.append(r.stderr.strip())
+                time.sleep(2)   # scancel returning != the manager has stopped
+            children = [j for j in _child_ids() if j not in managers]
+            if children:
+                r = _runtime.scancel(children)
+                if r.returncode != 0:
+                    errors.append(r.stderr.strip())
+            for err in errors:
+                print(f"{Fore.RED}scancel error: {err}{Style.RESET_ALL}")
+            print(f"{Fore.GREEN}[{type(self).name}] cancelled "
+                  f"{len(managers) + len(children)} job(s).{Style.RESET_ALL}")
             for step, meta in self.jobs.items():
                 if meta.get("status") in (_PENDING, _RUNNING):
                     meta["status"] = _FAILED
                     _write_status(self._run_files_dir, step, _FAILED, "cancelled by user")
             self.save(silent=True)
         else:
-            pid_file = self._paths.executor_pid
-            if not pid_file.exists():
+            outcome, pid = _runtime.signal_executor(self._paths.executor_pid)
+            if outcome == "none":
                 print(f"{Fore.YELLOW}No local executor running (no PID file).{Style.RESET_ALL}")
                 return
+            if outcome == "stale":
+                print(f"{Fore.YELLOW}Removed a stale executor.pid (no PID in it).{Style.RESET_ALL}")
+                return
+            if outcome == "signalled":
+                print(f"{Fore.GREEN}Sent SIGTERM to executor (PID {pid}).{Style.RESET_ALL}")
+            else:
+                print(f"{Fore.YELLOW}Process already finished.{Style.RESET_ALL}")
             try:
-                pid = int(pid_file.read_text().strip())
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                    print(f"{Fore.GREEN}Sent SIGTERM to executor (PID {pid}).{Style.RESET_ALL}")
-                except ProcessLookupError:
-                    print(f"{Fore.YELLOW}Process already finished.{Style.RESET_ALL}")
-                pid_file.unlink(missing_ok=True)
                 for step, meta in self.jobs.items():
                     if meta.get("status") in (_RUNNING, _PENDING):
                         meta["status"] = _FAILED

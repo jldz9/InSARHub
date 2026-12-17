@@ -1,0 +1,32 @@
+=== wd/isce/run_files/run_01_unpack_topo_reference_logs/run_01_unpack_topo_reference_0000.sbatch ===
+#!/bin/bash
+#SBATCH --job-name=i01_0000
+#SBATCH --output=<TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/run_01_unpack_topo_reference_0000_slurm_%j.out
+#SBATCH --error=<TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/run_01_unpack_topo_reference_0000_slurm_%j.err
+#SBATCH --time=02:00:00
+#SBATCH --partition=normal
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=8G
+#SBATCH --account=proj01
+
+export PYTHONPATH='/opt/isce2/share/isce2:'
+export PATH='/opt/isce2/share/isce2/topsStack:/opt/isce2/bin:/usr/local/bin:/usr/bin:/bin'
+
+if [[ -f <TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/cmd_0000.done ]]; then echo "cmd_0000 already done, skipping."; exit 0; fi
+
+_t0=$(date +%s)
+echo "[$(date)] START run_01_unpack_topo_reference cmd_0000"
+<PYTHON> SentinelWrapper.py -c cfg_0 > <TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/cmd_0000.log 2>&1
+_rc=$?
+_elapsed=$(( $(date +%s) - _t0 ))
+if [[ $_rc -eq 0 ]]; then
+  echo "[$(date)] DONE  run_01_unpack_topo_reference cmd_0000 elapsed=${_elapsed}s"
+  touch <TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/cmd_0000.done
+  rm -f <TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/cmd_0000.fail
+else
+  echo "[$(date)] FAIL  run_01_unpack_topo_reference cmd_0000 elapsed=${_elapsed}s rc=$_rc"
+  echo $_rc > <TMP>/wd/isce/run_files/run_01_unpack_topo_reference_logs/cmd_0000.fail
+  exit $_rc
+fi

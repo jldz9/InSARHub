@@ -145,15 +145,19 @@ def sbatch_template_header() -> dict:
             "_options": dict(SBATCH_OPTIONS_HELP)}
 
 
-def _slurm_walltime_seconds(text: str) -> int | None:
+def walltime_seconds(text) -> int | None:
     """Seconds for a SLURM walltime string, or None if it isn't a finite time.
 
     SLURM accepts minutes, minutes:seconds, hours:minutes:seconds, days-hours,
     days-hours:minutes and days-hours:minutes:seconds -- note a bare number
     means *minutes* on its own but *hours* once a ``days-`` prefix is present,
     which is the one genuinely surprising case here.
+
+    The one walltime parser in the package: ISCE2_Base once had two more of
+    its own, which read ``1-00:00:00`` as 0 and ``2-12`` (days-hours) as
+    2 days 12 *minutes*.
     """
-    t = text.strip()
+    t = str(text).strip()
     if not t or t.lower() in {"infinite", "unlimited", "n/a", "none"}:
         return None
     days = 0
@@ -176,6 +180,18 @@ def _slurm_walltime_seconds(text: str) -> int | None:
     else:
         return None
     return days * 86400 + h * 3600 + m * 60 + s
+
+
+# Former private name, kept so external code importing it keeps working.
+_slurm_walltime_seconds = walltime_seconds
+
+
+def format_walltime(seconds: int) -> str:
+    """Seconds as a SLURM walltime: ``HH:MM:SS``, or ``D-HH:MM:SS`` from one day."""
+    d, rem = divmod(int(seconds), 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    return f"{d}-{h:02d}:{m:02d}:{s:02d}" if d else f"{h:02d}:{m:02d}:{s:02d}"
 
 
 @lru_cache(maxsize=None)
@@ -205,7 +221,7 @@ def partition_max_walltime(partition: str | None = None) -> str | None:
     # take the longest finite limit reported.
     best, best_secs = None, -1
     for v in values:
-        secs = _slurm_walltime_seconds(v)
+        secs = walltime_seconds(v)
         if secs is not None and secs > best_secs:
             best, best_secs = v.strip(), secs
     return best
@@ -241,6 +257,33 @@ def slurm_active_jobs() -> dict[str, str]:
         return result
     except Exception:
         return {}
+
+
+def live_job_names() -> dict[str, str]:
+    """``{job_id: job_name}`` for this user's queued/running jobs.
+
+    NOT slurm_active_jobs(), which maps job id -> STATE. Both are
+    dict[str, str], so confusing them fails silently: a name check against
+    "PENDING"/"RUNNING" simply never matches and every job looks absent from
+    the queue. Empty when squeue is missing or fails.
+    """
+    import os
+
+    try:
+        p = subprocess.run(["squeue", "-h", "-u", os.environ.get("USER", ""),
+                            "-o", "%i %j"], text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=20)
+        if p.returncode != 0:
+            return {}
+    except Exception:                                            # noqa: BLE001
+        return {}
+    out: dict[str, str] = {}
+    for line in p.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            out[parts[0].strip()] = parts[1].strip()
+    return out
 
 
 def slurm_job_states(job_ids: list[str]) -> dict[str, str]:
@@ -355,7 +398,7 @@ _MANAGER_SIZE_FIELDS = ("time", "cpus_per_task", "mem", "ntasks", "nodes")
 
 
 def build_sliding_window_manager(
-    job_name_base: str, commands: list[str], log_dir: Path, sbatch_dir: Path,
+    job_name_base: str, commands: list[str] | None, log_dir: Path, sbatch_dir: Path,
     max_concurrent: int, slurm_kwargs: dict, env_lines: list[str],
     write_status_fn: str, manager_time: str | None = None,
     next_manager_script: Path | None = None, next_job_id_file: Path | None = None,
@@ -363,10 +406,17 @@ def build_sliding_window_manager(
     extra_var_lines: list[str] | None = None,
     manager_slurm_kwargs: dict | None = None,
     manager_partition: str | None = None,
+    n_children: int | None = None,
 ) -> Path:
     """Generate N child sbatch scripts + one manager that submits them in a
     sliding window of at most max_concurrent at a time, polling squeue and
     refilling slots as they free up.
+
+    commands: one shell command per child job. Pass None, with n_children,
+        to manage child scripts the caller has already written as
+        ``<sbatch_dir>/<file_prefix>_<idx>.sbatch`` -- e.g. ISCE2_S1's group
+        tasks, each of which runs one command index of several steps. Such
+        children must still leave ``cmd_<idx>.done``/``.fail`` in log_dir.
 
     job_name_base: short SLURM job-name stem -- the manager becomes
         f"{job_name_base}_mgr", each child f"{job_name_base}_<idx>".
@@ -410,10 +460,15 @@ def build_sliding_window_manager(
         after LOG_DIR (before SUBMITTED_FILE) -- e.g. ISCE2_S1's STATUS_FILE.
     """
     label = label or file_prefix
-    n_cmds = len(commands)
+    if commands is None:
+        if n_children is None:
+            raise ValueError("pass commands, or n_children for pre-written child scripts")
+        n_cmds = n_children
+    else:
+        n_cmds = len(commands)
     extra_var_lines = extra_var_lines or []
 
-    for i, cmd in enumerate(commands):
+    for i, cmd in enumerate(commands or []):
         build_cmd_sbatch_script(f"{job_name_base}_{i:04d}", cmd, i, log_dir,
                                  slurm_kwargs, env_lines, sbatch_dir, file_prefix, label)
 

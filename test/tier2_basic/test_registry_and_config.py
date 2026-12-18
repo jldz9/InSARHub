@@ -328,6 +328,40 @@ def test_hiding_a_downloader_does_not_unregister_it():
         )
 
 
+def _asf_downloader_names():
+    import insarhub.downloader  # noqa: F401  (registers the downloaders)
+    from insarhub.downloader.asf_base import ASF_Base_Downloader
+    return sorted(n for n, c in Downloader._registry.items()
+                  if issubclass(c, ASF_Base_Downloader))
+
+
+@pytest.mark.parametrize("name", _asf_downloader_names())
+def test_granule_example_is_a_name_the_parser_accepts(name):
+    """``granule_example`` is the GUI's granule paste-box placeholder. It must be
+    None or a name InSARHub's own scene-name parser keeps unchanged
+    (``_SCENE_NAME_RE`` after extension stripping), so a user who pastes the
+    example gets it searched. If this fails, the placeholder shows something the
+    parser silently drops (empty, a stray extension, spaces, a short token)."""
+    from insarhub.utils.tool import _SCENE_NAME_RE, _extract_scene_names
+
+    example = Downloader._registry[name].granule_example
+    if example is None:
+        return
+    assert isinstance(example, str) and example.strip(), repr(example)
+    assert _SCENE_NAME_RE.match(example), f"{name}.granule_example fails the name regex: {example!r}"
+    assert _extract_scene_names([example]) == [example], (
+        f"{name}.granule_example is altered by the parser: {_extract_scene_names([example])}")
+
+
+def test_granule_examples_are_not_shared_between_downloaders():
+    """Each downloader shows an example of its OWN product. If this fails, a
+    granule name was copied between classes, so e.g. the NISAR_GSLC paste box
+    suggests a name that granule_search returns as some other product."""
+    examples = {n: Downloader._registry[n].granule_example for n in _asf_downloader_names()}
+    named = [e for e in examples.values() if e is not None]
+    assert len(named) == len(set(named)), examples
+
+
 # ── Cross-processor API consistency ──────────────────────────────────────────
 
 @pytest.mark.parametrize("name", sorted(Processor._registry))

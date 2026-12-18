@@ -72,11 +72,22 @@ def test_gui_reports_real_credentials(live_api):
 
     If the GUI cannot see credentials that the CLI can, the user is told to log
     in when they already have.
+
+    The Earthdata row is a real login against Earthdata Login now, not a
+    ~/.netrc presence check, so an Earthdata outage is a skip (the credentials
+    could not be judged), not a failure. Anything else -- a rejected password,
+    no entry, an unclassified answer -- still fails.
     """
     status = live_api.get("/api/auth-status").json()
-    assert status.get("earthdata_connected") is True, (
-        f"GUI does not see the Earthdata credentials tier 3 is running with: {status}"
+    earthdata = status.get("earthdata_status")
+    assert earthdata in {"ok", "service_unavailable"}, (
+        f"GUI does not accept the Earthdata credentials tier 3 is running with: "
+        f"earthdata_status={earthdata!r}, detail={status.get('earthdata_detail')!r}"
     )
+    if earthdata == "service_unavailable":
+        pytest.skip(f"Earthdata Login is unavailable, so the GUI could not verify the "
+                    f"credentials: {status.get('earthdata_detail')}")
+    assert status.get("earthdata_connected") is True, status
 
 
 # ── Search ───────────────────────────────────────────────────────────────────

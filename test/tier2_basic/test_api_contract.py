@@ -190,3 +190,93 @@ def test_pair_db_lookup_accepts_a_large_pair_list_over_post(api_client, tmp_path
     # The equivalent GET URL would not fit the request line, which is why the
     # POST form exists.
     assert len(",".join(pairs)) > 64 * 1024
+
+
+def test_workflows_serves_each_downloaders_own_granule_example(api_client):
+    """Every downloader entry in /api/workflows carries ``granule_example`` (the
+    GUI's granule paste-box placeholder), equal to that downloader class's own
+    attribute: a string, or None when it declares none. Processor and analyzer
+    entries do not carry the key. If this fails, the GUI shows a missing,
+    stale or hardcoded example for some downloader, or the key leaked onto
+    workflows that have no granule search."""
+    from insarhub import Downloader
+
+    workflows = api_client.get("/api/workflows").json()
+    downloaders = workflows["downloaders"]
+    assert downloaders, "sanity: /api/workflows lists no downloaders"
+
+    for name, meta in downloaders.items():
+        assert "granule_example" in meta, f"{name} entry has no granule_example"
+        served = meta["granule_example"]
+        assert served is None or isinstance(served, str), (name, served)
+        assert served == Downloader._registry[name].granule_example, (name, served)
+    assert any(isinstance(m["granule_example"], str) for m in downloaders.values()), (
+        "sanity: no downloader serves an example at all")
+
+    for kind in ("processors", "analyzers"):
+        leaked = sorted(n for n, m in workflows[kind].items() if "granule_example" in m)
+        assert not leaked, f"{kind} carrying granule_example: {leaked}"
+
+
+# ── Credentials panel: /api/auth-status shape ────────────────────────────────
+#
+# The panel switches on these values. Their classification logic is covered in
+# test_auth_status.py; this pins the wire shape the frontend reads.
+
+# Captured at import, before the api_client fixture replaces it.
+from insarhub.app.routes.auth import _build_auth_status as _REAL_BUILD_AUTH_STATUS  # noqa: E402
+
+_EARTHDATA_STATUSES = {"ok", "invalid_credentials", "service_unavailable", "no_credentials", "unknown"}
+_ACCOUNT_KINDS = {None, "invalid_credentials", "service_unavailable", "no_credentials", "unknown"}
+
+
+def _real_auth_status(api_client, monkeypatch, tmp_path):
+    """GET /api/auth-status?refresh=true with the real builder over a fake
+    network: a ~/.netrc account that works, one pool account that works, one
+    Earthdata rejects and one with no password."""
+    import _auth_fakes as fk
+    import insarhub.app.routes.auth as auth_routes
+
+    # Undo api_client's static answer for this one call, but stay offline.
+    monkeypatch.setattr(auth_routes, "_build_auth_status", _REAL_BUILD_AUTH_STATUS)
+    net = fk.install_fake_auth_net(monkeypatch, tmp_path)
+    net.write_netrc((fk.EDL_HOST, fk.USER, fk.PASSWORD))
+    (good, _), (bad, _) = fk.POOL_USERS[:2]
+    net.write_pool(f"{good}:{fk.POOL_USERS[0][1]}", f"{bad}:wrong-password", "nopass:")
+    response = api_client.get("/api/auth-status", params={"refresh": True})
+    assert response.status_code == 200, response.text
+    assert not net.unexpected
+    return response.json()
+
+
+def test_auth_status_carries_earthdata_status_and_per_account_error_kind(api_client, monkeypatch, tmp_path):
+    """/api/auth-status has earthdata_status/earthdata_detail, and every
+    account (main and pool) has error_kind/error_detail inside the allowed
+    sets. If this fails, the panel cannot tell an outage from a wrong
+    password, or switches on a value it does not know."""
+    status = _real_auth_status(api_client, monkeypatch, tmp_path)
+
+    assert status["earthdata_status"] in _EARTHDATA_STATUSES
+    assert isinstance(status["earthdata_detail"], str) and status["earthdata_detail"]
+    assert status["earthdata_connected"] is (status["earthdata_status"] == "ok")
+
+    accounts = [status["hyp3"], *status["credit_pool"]]
+    assert len(accounts) == 4
+    for account in accounts:
+        assert "error_kind" in account and "error_detail" in account, account
+        assert account["error_kind"] in _ACCOUNT_KINDS, account
+        if account["error_kind"] is None:
+            assert account["error_detail"] is None and "error" not in account, account
+        else:
+            assert account["error_detail"] and account["error"], account
+    assert [a["error_kind"] for a in accounts] == [None, None, "invalid_credentials", "no_credentials"]
+
+
+def test_api_client_offline_status_has_the_real_shape(api_client, monkeypatch, tmp_path):
+    """The api_client fixture's static answer has exactly the keys of the real
+    one. If this fails, tier-2 GUI tests run against a status shape the real
+    server no longer sends."""
+    offline = api_client.get("/api/auth-status").json()
+    assert offline["earthdata_status"] in _EARTHDATA_STATUSES
+    real = _real_auth_status(api_client, monkeypatch, tmp_path)
+    assert set(offline) == set(real)

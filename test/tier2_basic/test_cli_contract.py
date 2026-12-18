@@ -197,3 +197,134 @@ def test_unknown_flags_are_tolerated_for_config_passthrough():
         ["processor", "submit", "-P", "Hyp3_S1", "--some-config-key", "7"]
     )
     assert "--some-config-key" in extra
+
+
+# ── Retired downloader fields ────────────────────────────────────────────────
+
+def _asf_downloaders():
+    import insarhub.downloader  # noqa: F401  (registers the downloaders)
+    from insarhub.core.registry import Downloader
+    from insarhub.downloader.asf_base import ASF_Base_Downloader
+    return sorted(n for n, c in Downloader._registry.items()
+                  if issubclass(c, ASF_Base_Downloader))
+
+
+def _spellings(field_name):
+    return {"--" + field_name, "--" + field_name.replace("_", "-")}
+
+
+@pytest.mark.parametrize("name", _asf_downloaders())
+def test_retired_downloader_fields_are_never_offered_as_flags(name):
+    """No field in cli.main._RETIRED_DOWNLOADER_FIELDS becomes a flag in the
+    parser the CLI builds for any ASF downloader's config, in either spelling,
+    and passing one leaves it unparsed (so the CLI rejects it as unknown). If
+    this fails, a retired field -- kept on the dataclass only so old configs
+    load -- is accepted on the command line again, and a search the
+    downloader will refuse is started instead of failing on the spot."""
+    import dataclasses
+
+    from insarhub.cli import main as cli_main
+    from insarhub.core.registry import Downloader
+
+    retired = cli_main._RETIRED_DOWNLOADER_FIELDS
+    assert retired, "sanity: no retired fields to check"
+    cfg_cls = Downloader._registry[name].default_config
+    fields = {f.name for f in dataclasses.fields(cfg_cls)}
+    # Retired fields stay on the dataclass (old insarhub_config.json files must
+    # still load), so the parser had something to skip -- this is not vacuous.
+    assert retired <= fields, f"retired fields missing from {cfg_cls.__name__}: {retired - fields}"
+
+    parser = cli_main._build_config_parser(cfg_cls)
+    offered = set(parser._option_string_actions)
+    for field_name in sorted(retired):
+        assert not (_spellings(field_name) & offered), (
+            f"{name}: retired field {field_name!r} is a flag: "
+            f"{sorted(_spellings(field_name) & offered)}")
+        for flag in sorted(_spellings(field_name)):
+            ns, unknown = parser.parse_known_args([flag, "X"])
+            assert flag in unknown, f"{name}: {flag} was parsed instead of left unknown"
+            assert getattr(ns, field_name, None) in (None, parser._unset_sentinel)
+
+
+@pytest.mark.parametrize("name", _asf_downloaders())
+def test_retired_downloader_fields_are_not_in_list_options(name, cli, tmp_path):
+    """`insarhub downloader -N <name> --list-options` is how users discover
+    flags. If this fails, it advertises a retired field the CLI rejects."""
+    from insarhub.cli import main as cli_main
+
+    code, out, err = cli("downloader", "-N", name, "-w", str(tmp_path), "--list-options")
+
+    assert code == 0, err
+    assert "--intersectsWith" in out, f"sanity: --list-options printed no fields:\n{out}"
+    for field_name in sorted(cli_main._RETIRED_DOWNLOADER_FIELDS):
+        for spelling in sorted(_spellings(field_name) | {field_name}):
+            assert spelling not in out, f"{name}: --list-options shows {spelling!r}"
+
+
+def test_retired_downloader_fields_alias_the_config_declaration():
+    """The CLI's retired set IS the config's one declaration, not a second
+    hand-kept list. If this fails, retiring a field on ASF_Base_Config no longer
+    stops the CLI from offering it (or the CLI hides a field that is live)."""
+    from insarhub.cli import main as cli_main
+    from insarhub.config import ASF_Base_Config
+
+    assert cli_main._RETIRED_DOWNLOADER_FIELDS == ASF_Base_Config._retired_fields
+
+
+def test_search_skip_fields_is_immutable():
+    """_SEARCH_SKIP_FIELDS is a shared module default; a frozenset means no
+    caller can add to it in place and change every later parser. If this
+    fails, it became a mutable set again."""
+    from insarhub.cli import main as cli_main
+
+    assert isinstance(cli_main._SEARCH_SKIP_FIELDS, frozenset)
+
+
+@pytest.mark.parametrize("name", _asf_downloaders())
+def test_search_skip_fields_cover_each_config_retired_fields(name):
+    """The skip set used to build a downloader's flags includes every field its
+    config class retires. If this fails, a field retired on a config is still
+    generated as a flag for that downloader."""
+    from insarhub.cli import main as cli_main
+    from insarhub.core.registry import Downloader
+
+    cfg_cls = Downloader._registry[name].default_config
+    assert cli_main._search_skip_fields(cfg_cls) >= cfg_cls._retired_fields
+
+
+def test_a_field_retired_on_a_config_subclass_is_not_a_flag():
+    """Retiring a field on a config subclass is the only edit needed for the CLI
+    to stop offering it. If this fails, _search_skip_fields reads a fixed list
+    instead of the config class it is building flags for."""
+    import dataclasses
+    from typing import ClassVar
+
+    from insarhub.cli import main as cli_main
+    from insarhub.config import S1_SLC_Config
+
+    @dataclasses.dataclass
+    class _Cfg(S1_SLC_Config):
+        legacy_knob: str | None = None
+        _retired_fields: ClassVar[frozenset[str]] = S1_SLC_Config._retired_fields | {"legacy_knob"}
+
+    assert "legacy_knob" in cli_main._search_skip_fields(_Cfg)
+    offered = set(cli_main._build_config_parser(_Cfg)._option_string_actions)
+    assert not (_spellings("legacy_knob") & offered), sorted(_spellings("legacy_knob") & offered)
+    assert "--relativeOrbit" in offered, "sanity: the parser offers live fields"
+
+
+def test_list_options_bare_config_on_an_empty_workdir_shows_defaults(cli, tmp_path):
+    """With nothing saved, `--list-options --config` says so, lists the
+    defaults and exits 0 -- and, being a listing, writes nothing. If this
+    fails, the listing errors like a search would, or creates a config file in
+    a workdir the user only asked to inspect."""
+    workdir = tmp_path / "empty"
+    workdir.mkdir()
+
+    code, out, err = cli("downloader", "-N", "S1_SLC", "-w", str(workdir),
+                         "--list-options", "--config")
+
+    assert code == 0, err
+    assert "[INFO] No saved config found. Showing defaults." in out, out
+    assert "--relativeOrbit" in out, f"sanity: no fields listed:\n{out}"
+    assert list(workdir.rglob("*")) == [], sorted(map(str, workdir.rglob("*")))

@@ -38,6 +38,6 @@ Findings ranked most severe first. For each:
 - `file:line`
 - what is wrong
 - a concrete scenario where it breaks (input or state → wrong result)
-- the owner who should fix it: processor-engineer, interface-engineer, science-engineer, frontend-engineer, test-engineer, docs-writer or changelog-keeper
+- the owner who should fix it, by the path ownership in `.claude/CLAUDE.md`. In short: downloaders, analyzers, configs and science utils → science-engineer; processors, HPC and SLURM → processor-engineer; CLI, GUI backend and `utils/batch.py` → interface-engineer; React → frontend-engineer; packaging, CI and `scripts/` → build-engineer; `test/` → test-engineer; English docs → docs-writer; `.zh.md` → docs-translator; `CHANGELOG.md` → changelog-keeper
 
 Mark each finding CONFIRMED (you traced or reproduced it) or POSSIBLE (plausible, not verified). Leave out style nits unless they change meaning. If you find nothing significant, say so plainly. End with the fast-gate result.

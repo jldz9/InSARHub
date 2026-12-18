@@ -14,6 +14,7 @@ Agent definitions live in `.claude/agents/`. Each owns a fixed set of paths and 
 | `docs-translator` | Chinese mirrors: `docs/**/*.zh.md`, `README.zh.md` | sonnet / high |
 | `changelog-keeper` | `CHANGELOG.md` | sonnet / medium |
 | `code-reviewer` | read-only review of a diff | opus / high |
+| `slurm-runner` | **runs** real-data e2e tests on the SMI cluster (cashew) over SSH: sync, build envs, submit `scripts/slurm_e2e`, check results. Never edits the repo; submits only with the user's explicit approval | sonnet / medium |
 
 ## Order for a typical change
 1. **Bug fix:** `test-engineer` writes the failing tier-4 regression test.
@@ -23,7 +24,8 @@ Agent definitions live in `.claude/agents/`. Each owns a fixed set of paths and 
 5. Then the records:
    - `docs-writer` updates the English docs, then `docs-translator` mirrors its handoff into Chinese
    - `changelog-keeper` records the change; it can run alongside the docs agents
-6. Commits and pushes are the user's call. No agent commits or pushes.
+6. Real-data check on the cluster: `slurm-runner` (dry run by default; submit only when the user approves).
+7. Commits and pushes are the user's call. No agent commits or pushes.
 
 ## Shared rules
 - No processor-name branches in the CLI or GUI; behaviour is declared on the class (LocalProcessor contract in `core/base.py`).

@@ -23,7 +23,7 @@ graph
 ```
 </div>
 
-Every run is the same four stages — **search & select → process → analyze → post-process** — and differs only in which processor/analyzer backend does the work. Each command writes an `insarhub_config.json` to the workdir and reloads it on later runs, so after the first call you only pass what changed.
+Every run is the same four stages — **search & select → process → analyze → post-process** — and differs only in which processor/analyzer backend does the work. Each command writes an `insarhub_config.json` to the workdir. Add `--config` to `insarhub downloader` or `insarhub processor submit` to reload it on a later run, so you only pass what changed (see [Loading a saved config](../advanced/cli_reference.md#loading-a-saved-config)).
 
 ## HyP3
 

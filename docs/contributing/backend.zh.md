@@ -269,6 +269,14 @@ class MyArchive_Base(BaseDownloader):
 
     `search()` 调用后，`self.active_results` 持有 ASF 搜索结果列表，`self.config.workdir` 为已解析的工作目录。
 
+    扩展它时有三点值得注意：
+
+    - **`granule_example`** — 将此类属性设置为您的产品对应的真实 ASF 场景名称（即 `asf.granule_search` 能够解析的名称）。GUI 会将其显示为场景名称粘贴框的占位符，通过 `/api/workflows` 提供。若保留为 `None`，GUI 会回退到中性的占位符。
+    - **非搜索配置字段** — 用于调整搜索之后的行为、而非查询本身的配置字段，必须列入 `_NON_SEARCH_FIELDS`（通过并集方式扩展），否则 `search()` 会将其作为未知关键字转发给 `asf.search()`，导致每次搜索都失败。
+    - **弃用字段** — 将其名称加入配置类的 `_retired_fields`，并保留该数据类字段，使旧的 `insarhub_config.json` 文件仍可加载，同时将其从 `_ui_fields` 中移除。CLI 不再为其生成标志，`--list-options` 和 GUI 会隐藏它，`search()` 在 AOI 搜索时会拒绝它，在按场景名称搜索时则发出警告并忽略它（与 `stack_from_id` 的处理方式相同）。
+
+    `search()` 只会重试那些可能自行恢复的失败；规则请参阅下载器参考中的[搜索](../advanced/downloader.md#search-retries)。因此，新出现的确定性失败会在第一次尝试时就暴露出来，而不是约 17 分钟之后。
+
 ## 添加新分析器
 
 创建 `src/insarhub/analyzer/mysensor_sbas.py`。继承 `Mintpy_SBAS_Base_Analyzer`，它处理 MintPy 配置文件写入、`run()`（将输出写入 `mintpy_dir`）、诊断地理编码和 `cleanup()`。只需实现 `prep_data()`——暂存输入文件并连接 `load_*` 配置字段。

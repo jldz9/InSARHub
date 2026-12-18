@@ -23,7 +23,7 @@ graph
 ```
 </div>
 
-每次运行都是相同的四个阶段 —— **搜索与选择 → 处理 → 分析 → 后处理** —— 区别仅在于由哪个处理器/分析器后端来完成工作。每个命令都会向工作目录写入一个 `insarhub_config.json`，并在后续运行时自动加载它，因此首次调用之后只需传入发生变化的参数。
+每次运行都是相同的四个阶段 —— **搜索与选择 → 处理 → 分析 → 后处理** —— 区别仅在于由哪个处理器/分析器后端来完成工作。每个命令都会向工作目录写入一个 `insarhub_config.json`。在后续运行时，为 `insarhub downloader` 或 `insarhub processor submit` 加上 `--config` 即可重新加载它，因此只需传入发生变化的参数（参见[加载已保存的配置](../advanced/cli_reference.md#loading-a-saved-config)）。
 
 ## HyP3
 

@@ -9,6 +9,9 @@ This release makes the four local processors (`ISCE2_S1`, `GMTSAR_S1`, `ISCE3_Bu
 * **One runtime.** Background runs, container runs and cancel share one module instead of six copied code paths.
 * **One lifecycle.** The CLI and GUI drive every processor through the same calls, with no per-processor branches.
 * **Bug fixes.** Seven bugs fixed, mostly in HPC mode: executor log output, walltime parsing, failed-command markers, the QOS limit, retry resources, and the GUI's sbatch template and dolphin analysis. Cancel now stops SLURM managers before their children for ISCE2 and ISCE3, so no jobs are orphaned.
+* **Downloader search.** `stack_from_id`, which never worked, is retired. A search retries only failures that can clear on their own, and a failing search now stops at once instead of after ~17 minutes.
+* **GUI and CLI.** One granule-name file rule, a clearer credentials panel that really logs in to Earthdata, and `--config` resolution shared by downloader and processor commands.
+* **Bug Fixes.** Fixes also cover `dis_scan()`, `hyp3_s1_batch_check()`, `--list-options --config`, comma-separated granule files, and the GUI startup credential check failing silently (it now logs the error type only, never the message).
 * **Testing.** HyP3 and the four local processors each get a full real-data workflow on the minimal stack, through the CLI and the GUI. Those workflows run on one machine or as SLURM batch jobs, and the local processors also run in SLURM HPC mode. Golden snapshots now pin the generated ISCE2 and ISCE3 HPC scripts.
 
 Behaviour you may notice:
@@ -17,6 +20,14 @@ Behaviour you may notice:
 * ISCE2 step-group managers appear in `squeue` as `i<NN-MM>_mgr` instead of `_grp`.
 * The `--hpc-mode --dry-run` time column uses SLURM's `D-HH:MM:SS` format.
 * `GMTSAR_S1.submit(steps=...)` raises a `ValueError` that explains why, instead of a `TypeError`.
+* `--stack_from_id` / `--stack-from-id` is rejected as an unknown flag. A saved config that still has `stack_from_id` loads, but an AOI search with it raises a `ValueError` at once.
+* A downloader search that hits a non-retryable error (any other 4xx, a bad request, a certificate failure, a programming error) now fails at once instead of after ~17 minutes.
+* Search retry lines read `Search failed (attempt k/10): <err>. Retrying in Ns`; the last one ends `Giving up.`
+* Bare `--config` on a downloader or processor command may print a stderr warning when several `p*_f*` stack folders have a saved config. The folder chosen is unchanged.
+* The credentials panel shows new labels ("Service unavailable", "Wrong password", "Not configured", "Error"). The Earthdata row now reflects a real login, so it can show "Invalid credentials" or "Service unavailable".
+* The `netrc` event of the auth-status stream arrives several seconds later (the Earthdata check is a network login, roughly 6-10 s). The HyP3 main-account row arrives after it (about 20 s on real servers), because that check starts only once Earthdata has answered. If both services stall, `/api/auth-status?refresh=true` and the stream's `done` event can take up to 60 s (two 30 s deadlines). Credit-pool rows still run in parallel.
+* If Earthdata rejects the `~/.netrc` credentials, HyP3 is not contacted and its row says the login was not attempted. A wrong password costs one failed Earthdata login per panel open, not two.
+* A password with characters outside Latin-1 (which HTTP basic auth cannot send) is now reported clearly before any request is made.
 
 ### HyP3 Job Naming
 
@@ -39,6 +50,42 @@ Behaviour you may notice:
 * `ISCE2_S1.submit(force=True)` re-runs steps that already succeeded; `GMTSAR_S1.submit()` explains that it cannot run single steps instead of raising `TypeError`.
 * The GUI can now force individual ISCE3 stages (previously ISCE2 only).
 
+### Downloader Search
+
+* Merged PR #15 (thanks to q1165600785): dropped a stale `"bbox"` entry from `ASF_Base_Downloader._NON_SEARCH_FIELDS`. No behaviour change, since no downloader config has had a `bbox` field since e17f27c.
+* Retired `stack_from_id`. It was never implemented: `asf.search()` has no such keyword, so setting it raised `TypeError` after ~17 minutes of retries. It is declared in `ASF_Base_Config._retired_fields`.
+  * `--stack_from_id` / `--stack-from-id` are rejected as unknown flags, and the field is hidden from `--list-options` and the GUI metadata.
+  * Saved configs containing it still load. An AOI/parameter search refuses it immediately with a `ValueError` naming `relativeOrbit` + `frame`, `--stacks`, or `granule_names`. A granule-name search prints one warning and ignores it.
+* `ASF_Base_Downloader.search()` now retries only failures that can clear on their own. The schedule is unchanged: 10 attempts, waits of 2 to 512 s.
+  * Retried: network errors (connection, timeout, dropped transfer, TLS handshake EOF, proxy unreachable), HTML or truncated responses, HTTP 5xx, 408 and 429, and 503/429 responses whose JSON body lacks `errors`.
+  * Raised at once: every other 4xx (including an unknown status), malformed-request errors (invalid URL, schema or header), certificate-verification failures (also through a proxy), redirect loops, and programming errors (`TypeError`, `ValueError`, `KeyError`, `AttributeError` without an HTTP response).
+  * Before, a CMR 400 retried for ~17 minutes, while an HTML 503 or a truncated response was not retried at all.
+  * Retry lines now read `Search failed (attempt k/10): <err>. Retrying in Ns`, and the last one `... Giving up.`
+* Downloader exceptions no longer contain ANSI colour codes, so job messages in the GUI are readable.
+
+### Granule-Name Files
+
+* One rule for `.txt`/`.csv`/`.xlsx` uploads and the GUI paste box (`parse_scene_names_from_file`, and the same split in `SearchFilters.tsx`): names are split on whitespace or commas, surrounding quotes are stripped, tokens starting with `#` are skipped (per token, not per line), and one extension (`.zip`, `.SAFE`, `.h5`) is stripped. A CSV/XLSX cell may now hold several names.
+* GUI search filters: a "?" help next to the granule upload explains the formats, and the paste-box placeholder shows a real example granule name for the selected downloader. `/api/workflows` downloader entries gain `granule_example`.
+* Every upload is now parsed by the backend (`/api/parse-granule-file`), so quoted CSV cells such as ASF Vertex exports work.
+
+### CLI Saved Config
+
+* `--config` for `insarhub downloader` and `insarhub processor ... submit` now resolves through one shared function. Messages name the file actually read (including legacy `downloader_config.json` / `processor_config.json`), and the error text is now "no saved <downloader|processor> config found in <workdir> or its p*_f* stack folders".
+* Processor `--list-options --config` now shows exactly what `submit --config` uses, including dropping the same runtime-only keys.
+* Bare `--config` prints a stderr warning when several `p*_f*` stack folders have a saved config, naming the one used and those passed over. The choice is unchanged (first in name order).
+
+### Credentials Panel
+
+* The Earthdata row now really logs in, using a read-only check. It used to only check that `~/.netrc` had an entry.
+* HyP3 and credit-pool rows show why an account failed: "Service unavailable", "Wrong password", "Not configured" or "Error", with details on hover. One banner appears when every account hits the same login-service outage: "The login service is unavailable: {detail}. This is a service-side outage, not a problem with your credentials. Try again later." Before, there was a bare "error". The trigger was the 2026-12-17 ASF login outage (cumulus HTTP 502).
+* The checks run in sequence for the `~/.netrc` account: the HyP3 main-account check starts only after the Earthdata check has answered. If Earthdata rejects the credentials, HyP3 is not contacted and the row says its login was not attempted. Credit-pool rows run in parallel.
+* The HyP3 main row logs in with the exact `~/.netrc` entry the panel shows, not requests' own netrc lookup (`$NETRC`, `~/_netrc`).
+* Passwords with characters outside Latin-1 are detected before any request and reported as such. Other unexpected errors show only the error type. The detail never contains any part of a password.
+* Closing the Settings panel while checks run no longer leads to a false "earlier account checks are still waiting" message. When the cap on stranded checks really is hit, the rows say the check "was not started". The stream always ends, even if a check thread cannot be started.
+* `/api/auth-status` gains `earthdata_status`, `earthdata_detail`, and per-account `error_kind` / `error_detail` (additive; the `netrc` stream event carries the Earthdata fields).
+* Each check has a 30 s deadline, so the panel no longer sticks on "checking..." when ASF stalls. The HyP3 `/user` call has a 15 s timeout, and the GUI server's startup check logs a failure as a warning with the exception type only (see Bug Fixes).
+
 ### Bug Fixes
 
 * Fixed `executor.log` missing InSARHub's own output under Jupyter (or any replaced `sys.stdout`), and losing the last lines on exit.
@@ -48,6 +95,13 @@ Behaviour you may notice:
 * Fixed the GUI writing ISCE2's numbered sbatch template into `ISCE3_Burst`/`ISCE3_NISAR` workdirs, so every stage ran on default resources.
 * Fixed GUI dolphin analysis (`ISCE3_Dolphin_*_PL`) running inside the web server even with `hpc_mode` on; it is now submitted to SLURM like the CLI does.
 * Fixed `ISCE2_S1` HPC `retry` (CLI and GUI) ignoring `sbatch_options.json`: reloaded processors never read it back, so retried steps went to partition `all` with 1 CPU, 4G and no account.
+* Fixed a comma-separated `.txt` granule file being rejected in the GUI with "No valid scene names found" (422).
+* Fixed bare `insarhub downloader --list-options --config` ignoring `insarhub_config.json` and showing defaults.
+* Fixed a stack folder whose `insarhub_config.json` lacks the command's section being misread as a raw config, which crashed with `Invalid override parameters ... 'processor'` / `'downloader'`.
+* Fixed `insarhub.utils.batch.dis_scan()` failing: `bbox=` was invalid since e17f27c, then `out_dir=`. It now runs; `bbox` accepts a list, numpy numbers or a WKT string, and the final message names the job file actually saved.
+* Fixed `hyp3_s1_batch_check()` aborting on a stack's `insarhub_config.json` and writing config and downloads into the current directory instead of the stack folder.
+* Fixed `/api/auth-status` returning HTTP 500 for an unreadable or non-UTF-8 `~/.cdsapirc`, or any crashing check.
+* Fixed the GUI server's startup credential check failing silently: the background task's exception was never seen, the auth cache stayed empty, and the first `/api/auth-status` ran every check again. It now logs a warning (`Startup credential check failed (<ErrorType>); /api/auth-status will retry on first request`). Only the exception type is logged, never the message, because messages from libraries such as `hyp3_sdk` or `requests` can contain credentials or auth URLs. The task is also kept referenced so it cannot be garbage-collected mid-run.
 
 ### Testing
 
@@ -56,9 +110,18 @@ Behaviour you may notice:
 * Tier-3 CLI tests wait on each processor's real stage status before running the analysis.
 * Real-data GUI tests for every local processor, locally and on SLURM. The HyP3 GUI test was rewritten: it skipped pair selection, polled a route without a required field, and asked for analyzer steps with the wrong parameter, so it could not pass.
 * New SLURM leg of tier 3 (`pytest -m "e2e and slurm"` on a login node): full `--hpc-mode` workflows for ISCE2, GMTSAR (pair and stack) and ISCE3 (burst and NISAR), plus cancel and retry.
+* New tier-2 contract tests for search kwargs and retry classification, granule-name parsing, CLI saved-config resolution and auth status, with shared fakes (`test/_asf_fakes.py`, `test/_auth_fakes.py`, `test/_saved_config.py`).
+* Ten new tier-4 regression tests, one per bug above, each shown to fail on the old code.
+* The tier-3 GUI credentials test tolerates an Earthdata outage.
+* Non-e2e tests no longer log in with, or read the contents of, real credential files, and outbound connections are blocked except in tests marked `needs_network`.
+
+### Dependencies
+
+* `requests>=2.27` is now declared in `pyproject.toml`, `environment.yml`, the conda recipe and the CI pip lists. `asf_base.py` imports it directly and needs `requests.exceptions.JSONDecodeError` (added in 2.27).
 
 ### Deprecations
 
+* `stack_from_id` (retired; see Downloader Search): saved configs still load, `--stack_from_id` is rejected.
 * `name_prefix` → `project_name`. The old field still works and forwards, with a `DeprecationWarning`; `--name-prefix` aliases `--project-name` and prints a notice. The meaning changed: the value is now the whole job name, not a prefix for per-pair names.
 
 ## [0.4.2]

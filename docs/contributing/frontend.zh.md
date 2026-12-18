@@ -62,7 +62,7 @@ npm run build
 | 文件 | 作用 |
 |---|---|
 | `TopBar.tsx` | 应用顶栏。包含下载器类型选择器、AOI WKT 文本输入、日期范围选择器、搜索按钮、过滤徽章、任务抽屉开关、设置开关和主题切换。 |
-| `SearchFilters.tsx` | 高级过滤弹出面板：飞行方向、路径/帧范围、最大结果数、场景名称文件上传（解析 `.txt`/`.csv`）。导出 `Filters` 类型和 `DEFAULT_FILTERS` 供 `App.tsx` 使用。 |
+| `SearchFilters.tsx` | 高级过滤弹出面板：飞行方向、路径/帧范围、最大结果数、场景名称框。上传的文件（`.txt`/`.csv`/`.xlsx`）由后端解析（`POST /api/parse-granule-file`），粘贴的文本则由客户端解析器处理，该解析器必须保持相同的令牌规则（`utils/tool.py` 中的 `parse_scene_names_from_file`）。它会显示“?”格式帮助，以及取自 `GET /api/workflows` 中 `granule_example` 的各下载器示例占位符。导出 `Filters` 类型和 `DEFAULT_FILTERS` 供 `App.tsx` 使用。 |
 | `StackSummaryDrawer.tsx` | 搜索返回的所有堆叠列表（按路径/帧分组）。显示每个堆叠的场景数、日期范围和飞行方向。点击行打开对应堆叠的 `ScenePanel`。 |
 | `ScenePanel.tsx` | 单堆叠详情侧边栏。显示堆叠中所有 SLC 场景，触发配对选择（`/api/select-pairs`），提供下载和轨道下载控件，以及配对质量评分入口。在重新挂载时保持活动任务 ID。 |
 | `StackSceneList.tsx` | `ScenePanel` 内使用的紧凑场景列表。每行显示获取日期、卫星平台（S1A/S1B）和产品类型。点击打开 `SceneDetailPanel`。 |

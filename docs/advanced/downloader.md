@@ -94,6 +94,29 @@ Downloader.available()
         results = dl.search()
         ```
 
+        **Retries.** A search that fails is retried only when the failure can clear on its own:
+        { #search-retries }
+
+        | Retried | Raised at once |
+        |---------|----------------|
+        | Network errors (connection, timeout, a connection reset mid-response, a dropped TLS handshake) | Any other HTTP 4xx, for example a 400 for a rejected query |
+        | HTTP 5xx | Malformed requests (bad URL, scheme or header) |
+        | HTTP 408 and 429 | TLS certificate verification failures, such as a corporate proxy re-signing traffic or an expired CA bundle |
+        | An HTML or truncated response, as a gateway returns during an outage | Redirect loops |
+
+        A failure outside this table, such as a bad option value, is also raised on the first attempt: retrying it would fail the same way. There are at most 10 attempts, waiting 2, 4, 8, ... 512 s between them (about 17 minutes in total). Each failed attempt prints one line:
+
+        ```
+        Search failed (attempt 3/10): <error>. Retrying in 8s
+        ```
+
+        After the tenth attempt the last line ends `Giving up.` instead of `Retrying in ...s`, and the original exception is raised. A search that finds nothing raises `ValueError` and is not retried.
+
+        **Granule names.** Set `granule_names` to look up named scenes instead of searching by AOI and dates: a single name, a list or comma-separated string of names, or the path to a `.txt`, `.csv` or `.xlsx` file of names. The AOI, date and orbit filters are not used for such a search, and it is not retried. The rules for reading a names file are described under [Granule names](cli_reference.md#granule-names) in the CLI reference.
+
+        !!! note "Building a stack"
+            To search one track, use `relativeOrbit` together with `frame`, or name the scenes with `granule_names`. `stack_from_id` is a retired field: it is not a CLI flag or GUI option any more, and a config that still sets it raises a `ValueError` naming those alternatives when `search()` runs an AOI/parameter search. With `granule_names` it is ignored, with a warning.
+
         ::: insarhub.downloader.ASF_Base_Downloader.search
             options:
                 show_source: false

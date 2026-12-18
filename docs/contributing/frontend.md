@@ -63,7 +63,7 @@ npm run build
 | File | Role |
 |---|---|
 | `TopBar.tsx` | App header. Contains downloader type selector, AOI WKT text input, date range pickers, search button, filter badge, jobs drawer toggle, settings toggle, and theme toggle. |
-| `SearchFilters.tsx` | Advanced filter popover: flight direction, path/frame range, max results, and granule-name file upload (parses `.txt`/`.csv`). Exposes `Filters` type and `DEFAULT_FILTERS` used by `App.tsx`. |
+| `SearchFilters.tsx` | Advanced filter popover: flight direction, path/frame range, max results, and granule-name box. Uploaded files (`.txt`/`.csv`/`.xlsx`) are parsed by the backend (`POST /api/parse-granule-file`), and the pasted text by a client-side parser that must keep the same token rules (`parse_scene_names_from_file` in `utils/tool.py`). It shows a "?" format help and a per-downloader example placeholder taken from `granule_example` in `GET /api/workflows`. Exposes `Filters` type and `DEFAULT_FILTERS` used by `App.tsx`. |
 | `StackSummaryDrawer.tsx` | List of all stacks returned by search (grouped by path/frame). Displays scene count, date range, and flight direction per stack. Click a row to open `ScenePanel` for that stack. |
 | `ScenePanel.tsx` | Per-stack detail sidebar. Shows all SLC scenes in the stack, triggers pair selection (`/api/select-pairs`), exposes download and orbit-download controls, and links to pair quality scoring. Persists active job IDs across remounts. |
 | `StackSceneList.tsx` | Compact scene list used inside `ScenePanel`. Renders acquisition date, platform (S1A/S1B), and product type per row. Click to open `SceneDetailPanel`. |

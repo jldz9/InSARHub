@@ -45,3 +45,7 @@ machine dataspace.copernicus.eu
 url: https://cds.climate.copernicus.eu/api
 key: 您的个人访问令牌
 ```
+
+#### 在 GUI 中检查账户
+
+在 GUI 中，**设置 → 账户认证** 会显示上述每个账户是否可用，其中 Earthdata 会执行一次真实的登录检查。每种状态的含义，以及如何区分服务故障与凭据问题，请参阅[检查凭据](../frontend/search.md#checking-your-credentials)。

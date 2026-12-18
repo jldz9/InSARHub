@@ -45,3 +45,7 @@ you [API Token](https://cds.climate.copernicus.eu/how-to-api):
 url: https://cds.climate.copernicus.eu/api
 key: your-personal-access-token
 ```
+
+#### Checking the accounts in the GUI
+
+In the GUI, **Settings → Auth** shows whether each account above works, with a real login check for Earthdata. See [Checking your credentials](../frontend/search.md#checking-your-credentials) for what each status means and how to tell a service outage from a credential problem.

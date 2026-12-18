@@ -26,32 +26,61 @@ insarhub downloader [options]
 | `--list-options` | — | Print all config fields for the selected downloader |
 | `--pipeline` | — | Show the compatible processor → analyzer tree for the selected downloader and exit |
 | `-w`, `--workdir` | cwd | Working directory |
-| `--config` | `<workdir>/insarhub_config.json` | Path to a saved downloader config JSON; omit the value to use the default path |
+| `--config` | off | Load a saved downloader config. Give a path, or omit the value to look in `<workdir>` (see [Loading a saved config](#loading-a-saved-config)). Without `--config`, nothing is loaded |
 
 ```bash
 # List available downloaders
 insarhub downloader --list-downloaders
 
-# List all config fields for S1_SLC (reads saved config if present)
+# List all config fields for S1_SLC (shows defaults)
 insarhub downloader -N S1_SLC --list-options
+
+# List the fields with the values a saved config would apply
+insarhub downloader -N S1_SLC --list-options --config
 ```
 
-After the first run, an `insarhub_config.json` is written to `workdir` with the full resolved config. On subsequent runs, this file is automatically loaded as defaults — so you only need to specify what changed:
+After the first run, an `insarhub_config.json` is written to `workdir` with the full resolved config. Pass `--config` on a later run to load it as defaults — so you only need to specify what changed. The saved file is **not** read unless you pass `--config`:
 
 ```bash
 # First run: full options required
 insarhub downloader -N S1_SLC --AOI -113.05 37.74 -112.68 38.00 \
     --start 2020-01-01 --end 2020-12-31 --stacks 100:466 -w /data/bryce
 
-# Subsequent run: config reloaded from /data/bryce/insarhub_config.json
-insarhub downloader -N S1_SLC -w /data/bryce
+# Subsequent run: --config reloads /data/bryce/insarhub_config.json
+insarhub downloader -N S1_SLC -w /data/bryce --config
 
 # Use a different config file
 insarhub downloader -w /data/bryce --config /other/path/my_config.json
-
-# Load default config path without specifying a value
-insarhub downloader -N S1_SLC --config
 ```
+
+#### Loading a saved config
+
+`--config` works the same way for `insarhub downloader` and `insarhub processor ... submit`; the only difference is which section of the saved file is read (the `downloader` or the `processor` section). The lookup order is:
+
+1. **`--config PATH`** — first reads the saved config in the folder that contains `PATH` (its `insarhub_config.json`, taking that role's section, or the legacy flat file). If that folder has none for the role, `PATH` itself is read as a flat config JSON.
+2. **Bare `--config`** (no value) — searches `<workdir>` in this order and uses the first hit:
+    1. `<workdir>/insarhub_config.json` (or the older `insarhub_workflow.json`) with a section for that role;
+    2. the legacy flat file, `downloader_config.json` (downloader) or `processor_config.json` (processor), in `<workdir>`;
+    3. the first `p*_f*` stack folder, in name order, that actually holds a config for that role (an `insarhub_config.json` section first, then the legacy flat file). A stack folder that never had that role written to it is skipped.
+
+The command prints `[INFO] Loaded saved config from <file>`, naming the file the values were actually read from.
+
+When bare `--config` falls back to a stack folder and more than one `p*_f*` folder has a config, the first in name order is used and a warning on stderr names the folder used and the ones passed over — each stack's config carries its own values (for the downloader, its `relativeOrbit` and `frame`), so check it is the stack you meant. To choose one, point at it directly:
+
+```bash
+insarhub downloader -w /data/bryce/p100_f466 --config      # -w <stack folder>
+insarhub downloader -w /data/bryce --config /data/bryce/p100_f466/insarhub_config.json
+```
+
+If nothing is found, the command exits with
+
+```
+[ERROR] --config specified but no saved downloader config found in <workdir> or its p*_f* stack folders
+```
+
+(`processor` in place of `downloader` for `processor submit`).
+
+`--list-options --config` uses the same lookup, so it shows exactly the values that a search or submit with `--config` will use. It prints `[INFO] Showing saved config from <file>` above the list, or `[INFO] No saved config found. Showing defaults.` if the lookup finds nothing. Without `--config`, `--list-options` shows the built-in defaults.
 
 Any config field shown by `--list-options` can be set directly as an extra flag:
 
@@ -79,6 +108,11 @@ insarhub downloader --stacks 100:466 20:118
 was available — an explicit selection that matches nothing is a typo or a stale
 config, not a reason to fall back to every stack.
 
+!!! note "Building a stack"
+    A stack is picked by `relativeOrbit` + `frame`, or with `--stacks PATH:FRAME` (above), or by naming its scenes with `granule_names` (next section). There is no flag for building a stack around a single reference scene; `--stack_from_id` is rejected as an unknown flag and no longer appears in `--list-options`.
+
+    An older `insarhub_config.json` that still carries a `stack_from_id` value keeps loading. A search by AOI/orbit/frame then stops before querying ASF with an error that names these alternatives, and a granule-name search prints a warning that the field is retired and ignored, then runs. Remove `stack_from_id` from the saved config to clear either message.
+
 #### Selecting burst stacks (`S1_Burst`)
 
 ASF returns no frame number on `SLC-BURST` products, so burst stacks are keyed by
@@ -101,6 +135,26 @@ The bare index is deliberately one-to-many: ASF reuses an index across subswaths
 (`124_266256_IW2` and `124_266256_IW3` both exist), so it selects both. Name the
 subswath to pin exactly one. Path zero-padding is ignored, so `87:87_185682_IW2`
 and `87:087_185682_IW2` are the same stack.
+
+### Granule names
+
+Instead of an AOI and date range, a search can look up specific scenes by name with the `granule_names` config field (`--granule_names` on the command line). The value is one scene name, a comma-separated list of names, or the path to a file of names (`.txt`, `.csv`, `.xlsx`, `.xls`; any other extension is read as plain text). When `granule_names` is set, the AOI, date and orbit filters are not used.
+
+```bash
+insarhub downloader -N S1_SLC --granule_names scenes.txt -w /data/scenes
+insarhub downloader -N S1_SLC --granule_names S1A_IW_SLC__1SDV_20200103T012546_20200103T012613_019646_02520B_305A,S1A_IW_SLC__1SDV_20200115T012545_20200115T012612_019821_0257FB_8D1F
+```
+
+Names in a file are read with these rules, which are also the rules of the GUI's paste box and file upload:
+
+- Text, and every CSV or Excel cell, is split on whitespace and commas, so names may be one per line, space-separated or comma-separated. In a CSV or Excel file, a name can be in any column or cell (all sheets are scanned).
+- Surrounding single or double quotes are stripped.
+- A token that starts with `#` is skipped. `#` marks a single token, not the rest of the line: `#S1A_...` is skipped, but in `# S1A_...` only the `#` is.
+- One file extension (`.zip`, `.SAFE`, `.h5`, ...) is stripped from each name.
+- Only name-like tokens are kept: at least 20 characters, letters, digits, `_` and `-`.
+- Duplicates are removed; names keep their first-seen order.
+
+A file with no valid name is rejected with "No valid scene names found".
 
 ### Pair selection
 
@@ -206,7 +260,7 @@ insarhub processor [--list-processors] <action> [options]
     | `-N`, `--name` | `Hyp3_S1` | Must be `Hyp3_S1` (default) |
     | `--list-options` | — | Print all config fields |
     | `-w`, `--workdir` | cwd | Working directory |
-    | `--config` | `<workdir>/insarhub_config.json` | Path to saved config; omit value to use default path |
+    | `--config` | off | Load a saved processor config: a path, or no value to look in `<workdir>` and its `p*_f*` stack folders (lookup order in [Loading a saved config](#loading-a-saved-config)). Without `--config`, nothing is loaded |
     | `--credential-pool` | `~/.credit_pool` | Path to a plain-text file with one `username:password` per line for multi-account submission |
     | `--project-name` | `ifg_<YYYYMMDD_HHMMSS>` | HyP3 job name shared by every job in the submission; `refresh`/`download` look the project up by it. Path/frame groups get `_p<path>_f<frame>` appended. Max 100 characters. (`--name-prefix` is a deprecated alias.) |
     | `--force-submit` | off | Submit pairs this work directory has already submitted. Without it a repeated `submit` raises instead of paying for the same interferograms twice. Not persisted — pass it again each time. |
@@ -215,7 +269,7 @@ insarhub processor [--list-processors] <action> [options]
     | `--pairs-file` | auto | Pairs JSON from `downloader --select-pairs` |
     | `--pairs` | — | Inline pairs as `"reference,secondary"` strings |
 
-    After submission, settings are saved to `insarhub_config.json`. Subsequent runs reload it automatically — only specify overrides:
+    After submission, settings are saved to `insarhub_config.json`. Pass `--config` on a later run to reload them — only specify overrides. The saved file is not read without `--config`:
 
     ```bash
     # First submission
@@ -224,8 +278,8 @@ insarhub processor [--list-processors] <action> [options]
     # Dry run (recommended before first real submission)
     insarhub processor submit -N Hyp3_S1 -w /data/bryce --dry-run
 
-    # Override a field and resubmit
-    insarhub processor submit -N Hyp3_S1 -w /data/bryce --phase_filter_parameter 0.5 --dry-run
+    # Reload the saved config, override a field and resubmit
+    insarhub processor submit -N Hyp3_S1 -w /data/bryce --config --phase_filter_parameter 0.5 --dry-run
 
     # Auto-detect pairs from p*_f* subfolders
     insarhub processor submit -w /data/bryce --dry-run
@@ -332,7 +386,7 @@ insarhub processor [--list-processors] <action> [options]
     | `-N`, `--name` | — | Must be `ISCE2_S1` |
     | `--list-options` | — | Print all config fields |
     | `-w`, `--workdir` | cwd | Working directory |
-    | `--config` | `<workdir>/insarhub_config.json` | Path to saved config |
+    | `--config` | `<workdir>/insarhub_config.json` | Load a saved config explicitly (path, or no value to look in `<workdir>` and its `p*_f*` stack folders; see [Loading a saved config](#loading-a-saved-config)). Without it, `submit` still reads `<workdir>/insarhub_config.json` silently if present |
     | `--bbox` | — | Bounding box `S N W E` in decimal degrees |
     | `--slc_dir` | `<workdir>/slc` | Directory containing SLC `.SAFE` files |
     | `--orbit_dir` | `<workdir>/slc` | Directory containing `.EOF` orbit files |

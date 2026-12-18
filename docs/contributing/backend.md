@@ -269,6 +269,14 @@ class MyArchive_Base(BaseDownloader):
 
     After `search()` is called, `self.active_results` holds the ASF result list and `self.config.workdir` is the resolved workdir.
 
+    Three things are worth knowing when you extend it:
+
+    - **`granule_example`** — set this class attribute to a real ASF granule name for your product (one that `asf.granule_search` resolves). The GUI shows it as the placeholder of the granule-name paste box, served through `/api/workflows`. Leave it `None` and the GUI falls back to a neutral placeholder.
+    - **Non-search config fields** — a config field that tunes behaviour after the search rather than the query itself must be in `_NON_SEARCH_FIELDS` (extend it by union), or `search()` forwards it to `asf.search()` as an unknown keyword and every search fails.
+    - **Retiring a field** — add its name to `_retired_fields` on the config class and keep the dataclass field so old `insarhub_config.json` files still load, and drop it from `_ui_fields`. The CLI stops generating a flag for it, `--list-options` and the GUI hide it, and `search()` refuses it on an AOI search and warns and ignores it on a granule-name search (as `stack_from_id` does).
+
+    `search()` retries only failures that can clear on their own; see [Search](../advanced/downloader.md#search-retries) in the downloader reference for the rule. A new deterministic failure therefore surfaces on the first attempt instead of after about 17 minutes.
+
 ## Adding a New Analyzer
 
 Create `src/insarhub/analyzer/mysensor_sbas.py`. Extend `Mintpy_SBAS_Base_Analyzer`, which handles MintPy config writing, `run()` (calls `TimeSeriesAnalysis` into `mintpy_dir`), diagnostic geocoding, and `cleanup()`. Only `prep_data()` is needed — stage input files and wire `load_*` config fields.

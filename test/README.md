@@ -181,10 +181,92 @@ The everyday safety net, and the tier to extend first.
   failures logged, no fork inside a container, `cancel()` by PID and by
   `scancel`. Processors are built by `test/_processors.py`, which stubs only
   the backend lookups in their constructors.
+- `test_processor_contract.py` — every local processor (ISCE2_S1, GMTSAR_S1,
+  ISCE3_Burst, ISCE3_NISAR) honours the one `LocalProcessor` lifecycle: the same
+  `submit`/`refresh`/`watch`/`retry` signatures, and no caller branching on a
+  processor name.
+- `test_downloader_search_kwargs.py` — every query `ASF_Base_Downloader.search()`
+  builds is one `asf_search` accepts, for every registered ASF downloader, plus
+  the retired-field machinery (`stack_from_id` is refused on an AOI search and
+  warned about on a granule-name search).
+- `test_downloader_search_retry.py` — which failures `search()` retries (network
+  errors, 5xx, 408/429, HTML or truncated responses) and which it raises at
+  once (other 4xx, malformed requests, certificate failures, redirect loops),
+  on the 10-attempt schedule, with no real waiting.
+- `test_granule_name_parsing.py` — the one token rule for granule-name text,
+  CSV and XLSX files, shared with the GUI paste box.
+- `test_cli_saved_config_resolution.py` — how `--config` finds a saved
+  downloader or processor config (workdir, then `p*_f*` stack folders), the
+  multi-stack warning, and that `--list-options --config` shows what submit uses.
+- `test_auth_status.py` — the GUI credential panel's checks: failure kind and
+  readable reason per account, a real Earthdata login, and no password or OAuth
+  code in any output.
+- `test_auth_check_lifecycle.py` — how each credential check's thread is
+  counted, started and abandoned: a check whose stream the browser closed is
+  detached rather than a timeout, a thread that cannot start or a saturated cap
+  still gives every row an answer, and the startup check logs failures by
+  exception type only.
+- `test_auth_login_attempts.py` — which logins the checks attempt and with
+  what: a password basic auth cannot carry is never sent, an unclassified
+  exception is reported by type only, HyP3 is not tried once Earthdata rejects
+  the `~/.netrc` password, and the same login is never attempted twice in
+  parallel.
+
+Shared helpers sit beside `_processors.py` in `test/`:
+
+- `_asf_fakes.py` — a fake `asf.search` that checks kwargs against the installed
+  `asf_search` signature and records them, with `time.sleep` replaced so retry
+  backoff is recorded rather than waited; builders for the errors `asf_search`
+  raises (`get_page_error`, `http_error`, `chained_4xx_error`,
+  `truncated_json_error`), and `granule_results` (with `fake_product`) to set what
+  `asf.granule_search` returns on the granule-name path.
+- `_saved_config.py` — builds saved-config trees for `--config` tests and stops
+  the command right after it has resolved the config.
+- `_auth_fakes.py` — fakes the network under the credential checks at
+  `requests.adapters.HTTPAdapter.send`, so hyp3_sdk's real login still runs,
+  and points every credential file into `tmp_path`
+  (`install_fake_auth_net`). It also holds the helpers the auth tests share:
+    - `leaked()` — which of the known test secrets appear anywhere in a value's
+      JSON form.
+    - `leaked_fragments()` — the same check for part of a secret, made per
+      character for non-ASCII characters (raw or escaped, such as `u4e2d`), and
+      flagging "position N" text, as in a `UnicodeEncodeError` message.
+    - `sse_events`, `read_stream`, `open_and_close_stream`, `run_bounded`,
+      `wait_until` — read or close the `/api/auth-status/stream` stream and run
+      a call with a deadline, so a hung check fails the test instead of hanging
+      the suite.
 
 Tier 2 must stay hermetic. No network, no backends, no writes outside
 `tmp_path`. The root `conftest.py` enforces the last one by `chdir`-ing every
 test into `tmp_path`.
+
+### Credentials and the network
+
+Starting the GUI app (`TestClient(app)`) runs the real credential checks against
+`~/.netrc`, `~/.credit_pool` and `~/.cdsapirc`. So the root `conftest.py` keeps
+real credentials and real sockets out of every test that is not tier 3, and the
+fast gate never reads your credential files or logs in anywhere:
+
+- **Credential isolation.** The autouse fixture
+  `_hermetic_credentials_and_network` points `state._NETRC`,
+  `state._CREDIT_POOL`, `state._CDSAPIRC` and `$NETRC` at an empty per-test
+  directory. A session fixture, `_no_real_credentials_for_the_session`, keeps
+  them empty between tests too, so a check thread that outlives its test cannot
+  read the real files. It does nothing when tier 3 is selected. A test that needs
+  credentials writes them into `tmp_path` with `install_fake_auth_net`.
+- **Socket guard.** Outbound connections other than loopback and `AF_UNIX` are
+  blocked. A blocked connection does not fail at the call site: the test errors at
+  teardown with "made real network connections (blocked)", naming the address and
+  the thread that tried it.
+
+| Marker | Credential redirect | Socket guard |
+|---|---|---|
+| none | yes | yes |
+| `needs_network` | yes | no |
+| `e2e` | no | no |
+
+If a test hits the guard, either fake the transport (see `_auth_fakes.py`) or, if
+it really must reach the internet, mark it `needs_network`.
 
 ## Tier 3 — end-to-end
 

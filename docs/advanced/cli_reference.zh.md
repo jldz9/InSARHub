@@ -26,32 +26,61 @@ insarhub downloader [options]
 | `--list-options` | — | 打印所选下载器的所有配置字段 |
 | `--pipeline` | — | 显示所选下载器兼容的 处理器 → 分析器 树并退出 |
 | `-w`, `--workdir` | cwd | 工作目录 |
-| `--config` | `<workdir>/insarhub_config.json` | 保存的下载器配置 JSON 文件路径；省略该值则使用默认路径 |
+| `--config` | 关闭 | 加载已保存的下载器配置。可给出路径，或省略该值以在 `<workdir>` 中查找（参见[加载已保存的配置](#loading-a-saved-config)）。不加 `--config` 时不会加载任何配置 |
 
 ```bash
 # 列出可用的下载器
 insarhub downloader --list-downloaders
 
-# 列出 S1_SLC 的所有配置字段（如存在已保存的配置则读取）
+# 列出 S1_SLC 的所有配置字段（显示默认值）
 insarhub downloader -N S1_SLC --list-options
+
+# 列出各字段，并显示已保存配置将应用的值
+insarhub downloader -N S1_SLC --list-options --config
 ```
 
-首次运行后，`workdir` 中会生成一个包含完整解析配置的 `insarhub_config.json`。后续运行时，该文件会自动作为默认值加载——因此只需指定发生变化的部分：
+首次运行后，`workdir` 中会生成一个包含完整解析配置的 `insarhub_config.json`。后续运行时传入 `--config` 即可将其作为默认值加载——因此只需指定发生变化的部分。除非传入 `--config`，否则**不会**读取已保存的文件：
 
 ```bash
 # 首次运行：需要提供完整选项
 insarhub downloader -N S1_SLC --AOI -113.05 37.74 -112.68 38.00 \
     --start 2020-01-01 --end 2020-12-31 --stacks 100:466 -w /data/bryce
 
-# 后续运行：从 /data/bryce/insarhub_config.json 重新加载配置
-insarhub downloader -N S1_SLC -w /data/bryce
+# 后续运行：--config 重新加载 /data/bryce/insarhub_config.json
+insarhub downloader -N S1_SLC -w /data/bryce --config
 
 # 使用不同的配置文件
 insarhub downloader -w /data/bryce --config /other/path/my_config.json
-
-# 不指定值，直接加载默认配置路径
-insarhub downloader -N S1_SLC --config
 ```
+
+#### 加载已保存的配置 {#loading-a-saved-config}
+
+`--config` 对 `insarhub downloader` 和 `insarhub processor ... submit` 的工作方式相同；唯一的区别是读取已保存文件中的哪一部分（`downloader` 部分或 `processor` 部分）。查找顺序如下：
+
+1. **`--config PATH`** — 首先读取包含 `PATH` 的文件夹中已保存的配置（其 `insarhub_config.json`，取该角色对应的部分，或旧版的扁平文件）。如果该文件夹中没有该角色的配置，则将 `PATH` 本身作为扁平配置 JSON 读取。
+2. **不带值的 `--config`** — 按以下顺序在 `<workdir>` 中查找，并使用第一个命中的结果：
+    1. `<workdir>/insarhub_config.json`（或较早的 `insarhub_workflow.json`）中包含该角色部分的文件；
+    2. `<workdir>` 中的旧版扁平文件：`downloader_config.json`（下载器）或 `processor_config.json`（处理器）；
+    3. 按名称顺序第一个真正保存了该角色配置的 `p*_f*` 堆叠文件夹（先看 `insarhub_config.json` 中的部分，再看旧版扁平文件）。从未写入过该角色配置的堆叠文件夹会被跳过。
+
+命令会打印 `[INFO] Loaded saved config from <file>`，指明实际读取数值的文件。
+
+当不带值的 `--config` 回退到某个堆叠文件夹，且有多个 `p*_f*` 文件夹都保存了配置时，将使用按名称顺序的第一个，并在 stderr 上给出警告，指明所用的文件夹和被跳过的文件夹——每个堆叠的配置都带有各自的值（对下载器而言即其 `relativeOrbit` 和 `frame`），因此请确认它就是你想要的堆叠。若要选定某一个，请直接指向它：
+
+```bash
+insarhub downloader -w /data/bryce/p100_f466 --config      # -w <stack folder>
+insarhub downloader -w /data/bryce --config /data/bryce/p100_f466/insarhub_config.json
+```
+
+如果什么都没有找到，命令将退出并给出
+
+```
+[ERROR] --config specified but no saved downloader config found in <workdir> or its p*_f* stack folders
+```
+
+（对于 `processor submit`，将 `downloader` 换成 `processor`。）
+
+`--list-options --config` 使用相同的查找方式，因此它显示的正是带 `--config` 的搜索或提交将使用的值。它会在列表上方打印 `[INFO] Showing saved config from <file>`；如果查找没有找到任何内容，则打印 `[INFO] No saved config found. Showing defaults.`。不带 `--config` 时，`--list-options` 显示内置默认值。
 
 `--list-options` 显示的任何配置字段均可直接作为额外标志设置：
 
@@ -78,6 +107,11 @@ insarhub downloader --stacks 100:466 20:118
 若搜索结果中没有任何堆叠与 `--stacks` 匹配，命令将以非零状态退出并列出可用的堆叠：
 显式指定却匹配不到，说明是拼写错误或配置过期，而不应回退到全部堆叠。
 
+!!! note "构建堆叠"
+    堆叠可通过 `relativeOrbit` + `frame` 选定，或使用 `--stacks PATH:FRAME`（见上文），或通过 `granule_names`（见下一节）指定其场景名称来选定。没有以单个参考场景为中心构建堆叠的标志；`--stack_from_id` 会被作为未知标志拒绝，并且不再出现在 `--list-options` 中。
+
+    仍带有 `stack_from_id` 值的旧版 `insarhub_config.json` 依然可以加载。按 AOI/轨道/帧搜索时，会在查询 ASF 之前停止，并给出列出上述替代方式的错误；按场景名称搜索时，会打印该字段已弃用且被忽略的警告，然后继续运行。从已保存的配置中删除 `stack_from_id` 即可消除这两种提示。
+
 #### 选择 burst 堆叠（`S1_Burst`）
 
 ASF 不为 `SLC-BURST` 产品返回帧号，因此 burst 堆叠改用 OPERA burst ID 作为键，
@@ -99,6 +133,26 @@ insarhub downloader -N S1_Burst --stacks 124:264305           # 所有子条带�
 （`124_266256_IW2` 与 `124_266256_IW3` 同时存在），因此两者都会被选中。
 要精确锁定一个堆叠，请写明子条带。路径的前导零会被忽略，
 故 `87:87_185682_IW2` 与 `87:087_185682_IW2` 指向同一堆叠。
+
+### 场景名称 {#granule-names}
+
+除了使用 AOI 和日期范围，搜索还可以通过 `granule_names` 配置字段（命令行为 `--granule_names`）按名称查找特定场景。其值可以是单个场景名称、以逗号分隔的名称列表，或名称文件的路径（`.txt`、`.csv`、`.xlsx`、`.xls`；其他扩展名按纯文本读取）。设置 `granule_names` 后，将不再使用 AOI、日期和轨道过滤条件。
+
+```bash
+insarhub downloader -N S1_SLC --granule_names scenes.txt -w /data/scenes
+insarhub downloader -N S1_SLC --granule_names S1A_IW_SLC__1SDV_20200103T012546_20200103T012613_019646_02520B_305A,S1A_IW_SLC__1SDV_20200115T012545_20200115T012612_019821_0257FB_8D1F
+```
+
+文件中的名称按以下规则读取，这些规则同样适用于 GUI 的粘贴框和文件上传：
+
+- 文本以及每个 CSV 或 Excel 单元格都会按空白字符和逗号拆分，因此名称可以每行一个、以空格分隔或以逗号分隔。在 CSV 或 Excel 文件中，名称可以位于任意列或单元格（会扫描所有工作表）。
+- 首尾的单引号或双引号会被去除。
+- 以 `#` 开头的令牌会被跳过。`#` 只标记单个令牌，而不是该行的其余部分：`#S1A_...` 会被跳过，但在 `# S1A_...` 中只有 `#` 被跳过。
+- 每个名称会去掉一个文件扩展名（`.zip`、`.SAFE`、`.h5` 等）。
+- 只保留形似名称的令牌：至少 20 个字符，由字母、数字、`_` 和 `-` 组成。
+- 重复项会被去除；名称保持首次出现的顺序。
+
+没有任何有效名称的文件会被拒绝，并提示 "No valid scene names found"。
 
 ### 干涉对选择
 
@@ -204,7 +258,7 @@ insarhub processor [--list-processors] <action> [options]
     | `-N`, `--name` | `Hyp3_S1` | 必须为 `Hyp3_S1`（默认） |
     | `--list-options` | — | 打印所有配置字段 |
     | `-w`, `--workdir` | cwd | 工作目录 |
-    | `--config` | `<workdir>/insarhub_config.json` | 已保存配置的路径；省略值则使用默认路径 |
+    | `--config` | 关闭 | 加载已保存的处理器配置：可给出路径，或不带值以在 `<workdir>` 及其 `p*_f*` 堆叠文件夹中查找（查找顺序见[加载已保存的配置](#loading-a-saved-config)）。不加 `--config` 时不会加载任何配置 |
     | `--credential-pool` | `~/.credit_pool` | 每行一条 `username:password` 的纯文本文件，用于多账户提交 |
     | `--project-name` | `ifg_<YYYYMMDD_HHMMSS>` | 本次提交所有作业共用的 HyP3 作业名；`refresh`/`download` 依此名称查回项目。按路径/帧分组时会追加 `_p<path>_f<frame>`。最长 100 字符。（`--name-prefix` 为已弃用的别名。） |
     | `--force-submit` | 关闭 | 提交该工作目录已提交过的配对。不加此项时重复 `submit` 会直接报错，避免为同一批干涉对重复付费。不会被持久化，每次都需重新指定。 |
@@ -213,7 +267,7 @@ insarhub processor [--list-processors] <action> [options]
     | `--pairs-file` | 自动 | 来自 `downloader --select-pairs` 的干涉对 JSON |
     | `--pairs` | — | 以 `"reference,secondary"` 字符串内联指定干涉对 |
 
-    提交后，设置将保存到 `insarhub_config.json`。后续运行会自动重新加载——只需指定覆盖项：
+    提交后，设置将保存到 `insarhub_config.json`。后续运行时传入 `--config` 即可重新加载——只需指定覆盖项。不带 `--config` 时不会读取已保存的文件：
 
     ```bash
     # 首次提交
@@ -222,8 +276,8 @@ insarhub processor [--list-processors] <action> [options]
     # 演习运行（建议在首次真实提交前执行）
     insarhub processor submit -N Hyp3_S1 -w /data/bryce --dry-run
 
-    # 覆盖某个字段并重新提交
-    insarhub processor submit -N Hyp3_S1 -w /data/bryce --phase_filter_parameter 0.5 --dry-run
+    # 重新加载已保存的配置，覆盖某个字段并重新提交
+    insarhub processor submit -N Hyp3_S1 -w /data/bryce --config --phase_filter_parameter 0.5 --dry-run
 
     # 自动从 p*_f* 子文件夹中检测干涉对
     insarhub processor submit -w /data/bryce --dry-run
@@ -330,7 +384,7 @@ insarhub processor [--list-processors] <action> [options]
     | `-N`, `--name` | — | 必须为 `ISCE2_S1` |
     | `--list-options` | — | 打印所有配置字段 |
     | `-w`, `--workdir` | cwd | 工作目录 |
-    | `--config` | `<workdir>/insarhub_config.json` | 已保存配置的路径 |
+    | `--config` | `<workdir>/insarhub_config.json` | 显式加载已保存的配置（路径，或不带值以在 `<workdir>` 及其 `p*_f*` 堆叠文件夹中查找；参见[加载已保存的配置](#loading-a-saved-config)）。不加该标志时，若 `<workdir>/insarhub_config.json` 存在，`submit` 仍会静默读取它 |
     | `--bbox` | — | 十进制度表示的边界框 `S N W E` |
     | `--slc_dir` | `<workdir>/slc` | 包含 SLC `.SAFE` 文件的目录 |
     | `--orbit_dir` | `<workdir>/slc` | 包含 `.EOF` 轨道文件的目录 |

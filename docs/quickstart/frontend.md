@@ -107,7 +107,7 @@ Click the active tool again to cancel drawing.
 Click the ⚙ Settings button to configure:
 
 - **General** — working directory, download workers
-- **Auth** — Earthdata and CDSE credentials
+- **Auth** — Earthdata and CDSE credentials, with a live status check for each account (see [Checking your credentials](../frontend/search.md#checking-your-credentials))
 - **Downloader** — downloader type and parameters
 - **Processor** — processor type and parameters
 - **Analyzer** — per-analyzer config (each analyzer type stores its own settings independently)

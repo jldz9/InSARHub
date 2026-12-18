@@ -94,6 +94,29 @@ Downloader.available()
         results = dl.search()
         ```
 
+        **重试。** 搜索失败时，仅当故障可能自行消除才会重试：
+        { #search-retries }
+
+        | 会重试 | 立即抛出 |
+        |---------|----------------|
+        | 网络错误（连接、超时、响应中途连接被重置、TLS 握手中断） | 任何其他 HTTP 4xx，例如查询被拒绝时的 400 |
+        | HTTP 5xx | 格式错误的请求（错误的 URL、协议或请求头） |
+        | HTTP 408 和 429 | TLS 证书验证失败，例如企业代理重新签名流量或 CA 证书包已过期 |
+        | HTML 或被截断的响应，如网关在服务中断期间返回的响应 | 重定向循环 |
+
+        不在此表内的失败（例如错误的选项值）同样会在第一次尝试时抛出：重试只会以同样的方式失败。最多尝试 10 次，每次之间等待 2、4、8、……、512 秒（总计约 17 分钟）。每次失败的尝试都会打印一行：
+
+        ```
+        Search failed (attempt 3/10): <error>. Retrying in 8s
+        ```
+
+        第十次尝试之后，最后一行以 `Giving up.` 结尾而不是 `Retrying in ...s`，并抛出原始异常。找不到任何结果的搜索会抛出 `ValueError`，且不会重试。
+
+        **场景名称。** 设置 `granule_names` 可查找指定名称的场景，而不是按 AOI 和日期搜索：可以是单个名称、名称列表或以逗号分隔的字符串，或包含名称的 `.txt`、`.csv` 或 `.xlsx` 文件路径。此类搜索不会使用 AOI、日期和轨道过滤条件，也不会重试。读取名称文件的规则见 CLI 参考中的[场景名称](cli_reference.md#granule-names)。
+
+        !!! note "构建堆叠"
+            若要搜索单个轨道，请将 `relativeOrbit` 与 `frame` 结合使用，或使用 `granule_names` 指定场景名称。`stack_from_id` 是已弃用字段：它不再是 CLI 标志或 GUI 选项，仍设置了它的配置在 `search()` 执行 AOI/参数搜索时会抛出 `ValueError`，并给出上述替代方式。与 `granule_names` 一起使用时，它会被忽略，并发出警告。
+
         ::: insarhub.downloader.ASF_Base_Downloader.search
             options:
                 show_source: false

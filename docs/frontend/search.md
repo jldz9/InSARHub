@@ -12,6 +12,36 @@ specify the work directory under setting
 Settings panel showing work directory and API configuration.
 ///
 
+### Checking your credentials
+
+The **Auth** tab lists each account InSARHub uses, with a status on the right of its row. Open the tab, or click **Refresh**, to run the checks again. While a check runs the row shows **Checking…**: the NASA Earthdata check takes around 6–10 seconds, and each HyP3 account (the main account and every account in the credit pool) can take longer, so the rows fill in one by one.
+
+The credit-pool accounts are checked in parallel. The **HyP3 (NASA ASF)** main row is different: it logs in with the same `~/.netrc` Earthdata entry, so it waits until the Earthdata row has answered and appears later (about 20 seconds on real servers).
+
+The Earthdata Login row makes a real, read-only login with the username and password from `~/.netrc`. It does not just look for the entry, and it never creates a token. The statuses are:
+
+| Status | Meaning |
+|--------|---------|
+| ✓ Connected | Earthdata Login accepted the credentials |
+| Service unavailable (amber) | Earthdata could not be reached or answered with a server error (HTTP 5xx or 429); the credentials were not judged |
+| Invalid credentials | Earthdata rejected the username or password in `~/.netrc` |
+| Not configured | There is no complete `machine urs.earthdata.nasa.gov` entry in `~/.netrc` |
+| Error | The check failed in some other way |
+
+The **HyP3 (NASA ASF)** row and each **HyP3 Credit Pool** account show a credit count when they work, and otherwise one of **Service unavailable** (amber), **Wrong password**, **Not configured** or **Error**. Only the Earthdata row ever shows **Invalid credentials**. The CDSE and CDS rows only show Connected or Not connected.
+
+If Earthdata rejects the `~/.netrc` password, the Earthdata row shows **Invalid credentials** and the HyP3 (NASA ASF) row shows **Wrong password**, with details saying its login was not attempted. HyP3 uses the same Earthdata credentials, so a second login would only fail again.
+
+A username or password that contains characters HTTP basic auth cannot send (anything outside Latin-1, such as Chinese characters) is reported as such, and no login is tried: the Earthdata row shows **Invalid credentials**, HyP3 rows show **Wrong password**, and the details say why. Change the password to use Latin-1 characters only. Error details never include the password text.
+
+Hover over a status, or tab to its **?** button and press Enter or click it, to read the reason for it. Press **Esc** to close the box.
+
+**Outage or credentials?** Amber means the service did not answer properly, so nothing is known about your credentials: wait and press **Refresh**. **Invalid credentials** and **Wrong password** mean the service answered and refused the login: fix `~/.netrc` (or the pool entry). When every HyP3 account reports **Service unavailable** with the same reason, the panel shows one banner above the credit pool:
+
+> The login service is unavailable: *reason*. This is a service-side outage, not a problem with your credentials. Try again later.
+
+A check that gets no answer for 30 seconds is given up on and shown as unavailable, with the detail "No response from ... within 30 s; try again later." The HyP3 main check starts only after Earthdata has answered, so if both services stall the panel can take up to 60 seconds before it finishes. If many checks have timed out in a row, new ones are not started and the detail reads, for example, "The HyP3 login was not started: 64 earlier account checks are still waiting for an answer; try again later, or restart the GUI server if this persists." In that case restart `insarhub-app`.
+
 ---
 
 ## Searching for Scenes
@@ -41,6 +71,28 @@ Check sigle or multiple footprints in the stack panel, click `+Add Job` to creat
 Search result footprints displayed on the map. Click a footprint to view scene details.
 ///
 
+
+---
+
+## Searching by Granule Names
+
+To fetch specific scenes instead of searching an area, click **Filters** in the top bar and use **Granule Names** (marked "overrides date/spatial search"). While names are loaded, the AOI and date range are ignored.
+
+There are two ways to enter names:
+
+- Click **↑ Upload File** and choose a `.csv`, `.xlsx` or `.txt` file. The names it holds are listed in the box below.
+- Type or paste names into the box, one per line or separated by commas or spaces. The placeholder is an example scene name for the selected downloader (for example, a Sentinel-1 SLC scene name when `S1_SLC` is selected), so you can see the shape of name that downloader expects.
+
+Hover over the **?** beside the file type list, tab to it, or click it to see the accepted formats. Press **Esc** to close it. An upload is always read by the server, not in the browser, so a file gets the same result here as with the CLI. The rules are:
+
+- Text, and every CSV or Excel cell, is split on whitespace and commas, so names can be on separate lines, separated by spaces, or comma-separated.
+- Surrounding quotes are stripped.
+- A token that starts with `#` is skipped.
+- One extension such as `.zip`, `.SAFE` or `.h5` is stripped from each name.
+- Only name-like tokens are kept: at least 20 characters of letters, digits, `_` and `-`.
+- Duplicates are removed.
+
+If a file has no valid names, the panel shows the server's reason ("No valid scene names found"). A count of loaded scenes appears under the box, and **Clear** empties it.
 
 ---
 

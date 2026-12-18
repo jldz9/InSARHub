@@ -16,6 +16,11 @@ class NISAR_RSLC(ASF_Base_Downloader):
     description = "NISAR L1 RSLC (radar SLC) search and download via ASF."
     default_config = NISAR_RSLC_Config
     product_label = "RSLCs"
+    # GUI paste-box placeholder (see ASF_Base_Downloader.granule_example).
+    # Real ASF granule over Parowan (track 157, frame 69), confirmed with
+    # asf.granule_search.
+    granule_example = ("NISAR_L1_PR_RSLC_037_157_D_069_4005_DHDH_A_"
+                       "20261210T022249_20261210T022324_P05036_N_F_J_001")
 
     # ASFProduct.stack() needs a baseline-stack reference that NISAR
     # granules do not carry -- it raises "'NoneType' object is not

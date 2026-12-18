@@ -2260,17 +2260,31 @@ class Slurmjob_Config:
 # no spaces, at least 20 chars, alphanumeric + underscores/hyphens.
 _SCENE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_\-]{19,}$')
 
+# The one token separator for every granule-name source: text files, each
+# CSV/XLSX cell, and the GUI paste box (SearchFilters.tsx splits on the same
+# /[\s,]+/). The GUI routes every upload through parse_scene_names_from_file,
+# so a comma-separated .txt -- which the old in-browser parser accepted -- must
+# split here too, or it comes back as "No valid scene names found".
+_SCENE_TOKEN_SEP_RE = re.compile(r'[\s,]+')
+
 
 def _extract_scene_names(tokens: list[str]) -> list[str]:
-    """Filter *tokens* to those matching the granule-name pattern, strip extensions."""
+    """Apply the granule-name token rule to *tokens* (strings or cell values).
+
+    Each item is split on whitespace/commas; every piece has surrounding
+    ``"``/``'`` stripped, is skipped if empty or starting with ``#``, loses
+    one file extension (``.zip``, ``.SAFE``, ``.h5``, ...), and is kept if it
+    matches :data:`_SCENE_NAME_RE`. Deduplicated, first-seen order.
+    """
     seen: dict[str, None] = {}
-    for token in tokens:
-        token = token.strip()
-        if not token or token.startswith('#'):
-            continue
-        stem = Path(token).stem if '.' in token else token
-        if _SCENE_NAME_RE.match(stem):
-            seen[stem] = None
+    for item in tokens:
+        for token in _SCENE_TOKEN_SEP_RE.split(str(item)):
+            token = token.strip().strip('"\'').strip()
+            if not token or token.startswith('#'):
+                continue
+            stem = Path(token).stem if '.' in token else token
+            if _SCENE_NAME_RE.match(stem):
+                seen[stem] = None
     return list(seen.keys())
 
 
@@ -2279,15 +2293,22 @@ def parse_scene_names_from_file(file_path: str) -> list[str]:
 
     Supported formats:
 
-    * **CSV** (``.csv``) — scene names may appear in any column.
+    * **CSV** (``.csv``) — scene names may appear in any column; quoted cells
+      are unquoted by :mod:`csv` first.
     * **Excel** (``.xlsx``, ``.xls``) — all sheets are scanned; names may be
       in any cell.
-    * **Plain text** (``.txt``, or any other extension) — one token per line;
-      whitespace-separated tokens on a line are each tested.
+    * **Plain text** (``.txt``, or any other extension) — the whole text.
 
-    Extensions such as ``.zip`` or ``.SAFE`` are stripped automatically, so
-    the returned names are ready for ``ASF_Base_Downloader.search_by_name()``.
-    Lines / cells that are blank or start with ``#`` are ignored.
+    Every format then applies the same token rule (shared with the GUI paste
+    box): the text, or each CSV/Excel cell, is split on runs of whitespace
+    and commas; surrounding ``"`` / ``'`` are stripped from each token;
+    tokens that are empty or start with ``#`` are skipped; one file extension
+    (``.zip``, ``.SAFE``, ``.h5``, ...) is stripped; what remains is kept if
+    it matches :data:`_SCENE_NAME_RE`. The result is deduplicated in
+    first-seen order and is ready for ``ASF_Base_Downloader.search_by_name()``.
+
+    ``#`` marks a *token*, not a line: ``#S1A_...`` is skipped, but in
+    ``# S1A_...`` only the ``#`` is, and the name is kept.
 
     Args:
         file_path: Path to the input file.
@@ -2329,9 +2350,8 @@ def parse_scene_names_from_file(file_path: str) -> list[str]:
         wb.close()
 
     else:
-        # Plain text or unknown extension — split on whitespace / newlines
-        text = path.read_text(encoding='utf-8-sig', errors='replace')
-        tokens = text.split()
+        # Plain text or unknown extension — _extract_scene_names splits it
+        tokens = [path.read_text(encoding='utf-8-sig', errors='replace')]
 
     names = _extract_scene_names(tokens)
     if not names:

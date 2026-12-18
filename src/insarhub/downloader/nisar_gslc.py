@@ -15,6 +15,10 @@ class NISAR_GSLC(ASF_Base_Downloader):
     description = "NISAR L2 GSLC (geocoded SLC) search and download via ASF."
     default_config = NISAR_GSLC_Config
     product_label = "GSLCs"
+    # GUI paste-box placeholder (see ASF_Base_Downloader.granule_example).
+    # Real ASF granule from a downloaded Parowan stack (track 157, frame 69).
+    granule_example = ("NISAR_L2_PR_GSLC_006_157_D_069_4005_DHDH_A_"
+                       "20251203T022249_20251203T022324_X05009_N_F_J_001")
 
     # ASFProduct.stack() needs a baseline-stack reference that NISAR
     # granules do not carry -- it raises "'NoneType' object is not

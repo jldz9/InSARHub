@@ -75,6 +75,15 @@ class ASF_Base_Config:
     start: str | None = None
     end: str | None = None
     season: list[int] | None = None
+    # RETIRED (listed in _retired_fields below) -- kept only so
+    # insarhub_config.json files saved by older versions still load. It was
+    # copied from the asf_search docs, where stack_from_id is a separate
+    # function, never a search() keyword, so forwarding it made every search
+    # raise TypeError. InSARHub builds stacks from AOI/orbit/frame searches and
+    # computes baselines in pair selection. ASF_Base_Downloader.search() refuses
+    # it with a ValueError on the AOI/parameter search and warns-and-ignores it
+    # on the granule-name search; it is deliberately absent from _ui_fields so
+    # the GUI no longer offers it.
     stack_from_id: str | None = None
     maxResults: int | None = None
     granule_names: str | list[str] | None = None
@@ -87,6 +96,16 @@ class ASF_Base_Config:
     # rewrites a multi-GB product). A value that suits one starves or overloads
     # the other.
     max_workers: int = 3
+
+    # Retired config fields: the single declaration every consumer reads.
+    # A retired field stays a normal dataclass field above (with a default) so
+    # saved insarhub_config.json files that carry it still load, but it is
+    # never sent to asf_search: ASF_Base_Downloader derives its
+    # _NON_SEARCH_FIELDS membership and its search() refusal from this set, and
+    # the CLI uses it to stop generating a flag for the field. Retiring another
+    # field means adding its name here (and keeping the dataclass field).
+    # A ClassVar, so it is never a dataclass field, CLI flag or GUI form field.
+    _retired_fields: ClassVar[frozenset[str]] = frozenset({"stack_from_id"})
 
     # ── UI metadata consumed by the API / settings panel ─────────────────────
     # The downloader CONFIG panel is deliberately minimal: only the operational
@@ -165,8 +184,6 @@ class ASF_Base_Config:
                             "hint": "Day-of-year range for seasonal filtering, e.g. 1,90"},
         "intersectsWith":  {"type": "text",
                             "hint": "WKT geometry for spatial intersection"},
-        "stack_from_id":   {"type": "text",
-                            "hint": "Build stack from a reference scene ID"},
         "maxResults":      {"type": "auto_number", "min": 1, "max": 50000, "step": 100,
                             "hint": "Maximum number of search results returned"},
         "granule_names":   {"type": "text",

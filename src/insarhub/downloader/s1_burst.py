@@ -74,6 +74,10 @@ class S1_Burst(ASF_Base_Downloader):
     # feed it back to --frame, which is exactly the int-parse crash described above.
     stack_key_label = "Burst_ID"
     product_label = "bursts"
+    # GUI paste-box placeholder (see ASF_Base_Downloader.granule_example).
+    # Real ASF burst granule (burst 020_041033_IW1) of the Parowan, UT
+    # reference scene S1B_IW_SLC__1SDV_20200103T012546_..._305A.
+    granule_example = "S1_041033_IW1_20200103T012606_VV_305A-BURST"
 
     search_filter_schema = [
         {"name": "flightDirection", "label": "Flight Direction", "kind": "select",

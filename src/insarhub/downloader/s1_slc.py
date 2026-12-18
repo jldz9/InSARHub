@@ -14,6 +14,9 @@ class S1_SLC(ASF_Base_Downloader):
     description = "Sentinel-1 SLC scene search and download via ASF."
     default_config = S1_SLC_Config
     product_label = "SLCs"
+    # GUI paste-box placeholder (see ASF_Base_Downloader.granule_example).
+    # Real ASF granule: the Parowan, UT reference scene, path 20.
+    granule_example = "S1B_IW_SLC__1SDV_20200103T012546_20200103T012613_019646_02520B_305A"
 
     search_filter_schema = [
         {"name": "flightDirection", "label": "Flight Direction", "kind": "select",

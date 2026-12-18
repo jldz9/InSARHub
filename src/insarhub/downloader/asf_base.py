@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 import getpass
 import os
+import re
+import ssl
 import threading
 import time
 from dataclasses import asdict
 from dateutil.parser import isoparse
 from collections import defaultdict
 from pathlib import Path
+from typing import ClassVar
 
 
 import asf_search as asf
@@ -15,7 +18,9 @@ import dem_stitcher
 import matplotlib
 import matplotlib.pyplot as plt
 import rasterio as rio
-from asf_search.exceptions import ASFAuthenticationError
+import requests
+from asf_search.exceptions import (ASFAuthenticationError, ASFSearch4xxError,
+                                   ASFSearchError)
 from colorama import Fore
 from pyproj import Transformer
 from shapely import wkt, plotting
@@ -31,7 +36,205 @@ from insarhub.utils.tool import _to_wkt
 # OpenStreetMap's tile servers are volunteer-run and require a valid,
 # identifying User-Agent (their tile usage policy); a bare request with
 # the default urllib UA is rejected with "Access blocked". Identify the app.
-_OSM_TILE_HEADERS = {"User-Agent": f"InSARHub/{__version__} (https://github.com/anomalyco/InSARHub)"}
+_OSM_TILE_HEADERS = {"User-Agent": f"InSARHub/{__version__} (https://github.com/jldz9/InSARHub)"}
+
+# ── Which asf.search() failures search() retries ─────────────────────────────
+# search() backs off 2, 4, ... 512 s over 10 attempts (~17 min in total). That
+# is only worth it for a failure that can clear on its own; a deterministic one
+# fails identically every time, and retrying it is what turned a bad
+# stack_from_id (TypeError) into a ~17-minute silent hang. The rule, applied by
+# _is_transient_search_error():
+#
+# RETRIED
+#   * requests.exceptions.RequestException -- network failures, checked FIRST:
+#     ConnectionError/Timeout, ChunkedEncodingError (connection reset
+#     mid-body), ContentDecodingError, RetryError, SSLError other than a
+#     certificate-verification failure (a dropped handshake -- ssl.SSLEOFError,
+#     "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of
+#     protocol" -- is often transient), ProxyError (a proxy restarting or
+#     briefly refusing connections clears on its own; see below for a proxy
+#     whose certificate does not verify), and JSONDecodeError. The last is how
+#     two common outages reach us: a 503/504 with an HTML body from the load
+#     balancer (asf_search's get_page() calls response.json() while handling
+#     the HTTPError) and a 200 whose JSON was truncated in transit.
+#     JSONDecodeError is ALSO a ValueError (and an InvalidJSONError), so it
+#     must be classified by RequestException membership before anything else.
+#   * ASFSearch5xxError and every other ASFSearchError (e.g. asf_search's own
+#     CMR read-timeout wrapper).
+#   * ASFSearch4xxError ONLY for HTTP 408 (Request Timeout) and 429 (Too Many
+#     Requests): backing off is the right answer to both.
+#   * ANY other exception whose chain carries a real HTTP response (an object
+#     with an int .status_code) with a 5xx/408/429 status. This is how a
+#     gateway outage with a JSON body that is not CMR's {"errors": ...} reaches
+#     us: get_page() evaluates response.json()['errors'] while handling the
+#     HTTPError, so {"message": "Service Unavailable"} on a 503 (or 429)
+#     surfaces as KeyError('errors') with the HTTPError on __context__. Only
+#     the response object counts here, never the "HTTP <code>:" message
+#     prefix, so an arbitrary KeyError/ValueError cannot match by its text.
+# RAISED AT ONCE
+#   * every other 4xx (a 400 is CMR rejecting the query; it will reject it the
+#     same way 17 minutes later), and a 4xx whose status cannot be determined
+#     (see _http_status) -- the conservative choice, because wrongly retrying a
+#     deterministic 4xx costs ~17 minutes while wrongly not retrying a
+#     transient one costs a re-run;
+#   * the same 4xx rule applies to a JSONDecodeError/HTTPError that carries a
+#     4xx response (e.g. a 403 HTML page from a WAF);
+#   * the request-side misconfiguration subclasses of RequestException in
+#     _DETERMINISTIC_REQUEST_ERRORS, and TooManyRedirects (a redirect loop
+#     between the same servers loops the same way on every attempt);
+#   * a TLS certificate-verification failure (_is_cert_verification_failure):
+#     a corporate MITM proxy re-signing traffic, an expired/missing CA bundle,
+#     a hostname mismatch. These fail identically on every attempt, and with
+#     an HTTPS proxy requests reports them as ProxyError, not SSLError, so the
+#     check covers every RequestException. Checked against requests 2.34.2 /
+#     urllib3 2.7.0 / OpenSSL 3.6: the chain carries ssl.SSLCertVerificationError
+#     and/or the text "[SSL: CERTIFICATE_VERIFY_FAILED]";
+#   * anything else with no HTTP response in its chain: TypeError from an
+#     unknown keyword, ValueError from a malformed option, KeyError/
+#     AttributeError in our own code.
+#
+# Requires requests >= 2.27, where requests.exceptions.JSONDecodeError first
+# appeared (hierarchy checked against requests 2.34.2). asf_search raises
+# ASFSearch4xxError/5xxError "from" the HTTPError in 12.2.3 through 13.1.0, so
+# the status is on e.__cause__.response.
+_SEARCH_MAX_ATTEMPTS = 10
+_RETRYABLE_4XX = frozenset({408, 429})
+
+# Subclasses of RequestException that describe the request WE built (URL,
+# scheme, header, body), so they recur on every attempt. InvalidURL covers
+# InvalidProxyURL; InvalidJSONError means our request body could not be
+# serialised -- its subclass JSONDecodeError (a bad RESPONSE body) is exempted
+# in _is_transient_search_error(). StreamConsumedError/UnrewindableBodyError
+# are request-body programming errors.
+_DETERMINISTIC_REQUEST_ERRORS = (
+    requests.exceptions.InvalidURL,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.InvalidHeader,
+    requests.exceptions.URLRequired,
+    requests.exceptions.InvalidJSONError,
+    requests.exceptions.StreamConsumedError,
+    requests.exceptions.UnrewindableBodyError,
+    # Not request-side, but just as deterministic: the redirect loop is in the
+    # servers' configuration (requests gives up after 30 hops every time).
+    requests.exceptions.TooManyRedirects,
+)
+
+# OpenSSL's reason code for every certificate-verification failure (untrusted
+# or self-signed issuer, expired certificate, hostname mismatch). It survives
+# where the ssl.SSLCertVerificationError object does not: through an HTTPS
+# proxy, urllib3 puts that object in ProxyError's *args*, not its chain.
+_CERT_VERIFY_FAILED = "CERTIFICATE_VERIFY_FAILED"
+
+# asf_search formats its 4xx/5xx messages as f"HTTP {status_code}: {errors}".
+_HTTP_STATUS_PREFIX = re.compile(r"^\s*HTTP (\d{3}):")
+
+
+def _exception_chain(exc: BaseException):
+    """Yield ``exc`` and then each linked exception (cause, else context)."""
+    seen: set[int] = set()
+    linked: BaseException | None = exc
+    while linked is not None and id(linked) not in seen:
+        seen.add(id(linked))
+        yield linked
+        linked = linked.__cause__ or linked.__context__
+
+
+def _response_status(exc: BaseException) -> int | None:
+    """Status of the first real HTTP response on ``exc`` or down its chain.
+
+    Looks for a ``.response`` with an int ``status_code`` on ``exc`` and then
+    down its exception chain: ``__cause__`` for asf_search's ``raise
+    ASFSearch4xxError(...) from exc``, ``__context__`` for an exception raised
+    while asf_search was handling the HTTPError (a JSONDecodeError from an HTML
+    body, a KeyError('errors') from a JSON body without that key). The chain
+    has to be walked, not just looked at one level deep: ``Response.json()``
+    re-raises the stdlib decode error as requests' JSONDecodeError, so the
+    HTTPError is TWO links back (requests JSONDecodeError ->
+    json.JSONDecodeError -> HTTPError). ``Response`` is falsy for a 4xx/5xx,
+    so this never tests it for truth. Never reads the message.
+    """
+    for linked in _exception_chain(exc):
+        code = getattr(getattr(linked, "response", None), "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """HTTP status behind ``exc``, or None if it cannot be determined.
+
+    :func:`_response_status`, falling back to the ``"HTTP <code>:"`` prefix of
+    the message (asf_search's own 4xx/5xx format). Use this only for exception
+    types whose message format is known; for anything else use
+    :func:`_response_status`, so arbitrary text cannot pass for a status.
+    """
+    code = _response_status(exc)
+    if code is not None:
+        return code
+    m = _HTTP_STATUS_PREFIX.match(str(exc))
+    return int(m.group(1)) if m else None
+
+
+def _is_cert_verification_failure(exc: BaseException) -> bool:
+    """True if a TLS certificate failed verification somewhere behind ``exc``.
+
+    Direct HTTPS: requests.SSLError -> MaxRetryError -> urllib3.SSLError ->
+    ssl.SSLCertVerificationError. Through an HTTPS proxy: requests.ProxyError
+    -> MaxRetryError -> urllib3.ProxyError -> urllib3.SSLError, with the
+    SSLCertVerificationError only in that last link's args -- so the OpenSSL
+    reason text is checked as well. A dropped handshake (ssl.SSLEOFError,
+    "UNEXPECTED_EOF_WHILE_READING") carries neither and stays transient.
+    """
+    return any(isinstance(linked, ssl.SSLCertVerificationError)
+               or _CERT_VERIFY_FAILED in str(linked)
+               for linked in _exception_chain(exc))
+
+
+def _status_is_transient(status: int) -> bool:
+    """Only a 4xx other than 408/429 is deterministic; 5xx and the rest retry."""
+    return not (400 <= status < 500) or status in _RETRYABLE_4XX
+
+
+def _is_transient_search_error(exc: BaseException) -> bool:
+    """Should search() back off and retry after ``exc``? See the rule above."""
+    if isinstance(exc, requests.exceptions.RequestException):
+        if (isinstance(exc, _DETERMINISTIC_REQUEST_ERRORS)
+                and not isinstance(exc, requests.exceptions.JSONDecodeError)):
+            return False
+        if _is_cert_verification_failure(exc):
+            return False
+        status = _http_status(exc)
+        return status is None or _status_is_transient(status)
+    if isinstance(exc, ASFSearch4xxError):
+        # Unknown status -> not retried (conservative; see the rule above).
+        return _http_status(exc) in _RETRYABLE_4XX
+    if isinstance(exc, ASFSearchError):
+        return True
+    # e.g. KeyError('errors') from get_page() on a 503/429 whose JSON body has
+    # no "errors" key. Response object only -- never the message text.
+    status = _response_status(exc)
+    return status is not None and _status_is_transient(status)
+
+
+# Per-field guidance for the refusal of a retired config field (the set of
+# retired fields itself is ASF_Base_Config._retired_fields). A field without an
+# entry here still gets a correct, generic refusal.
+_RETIRED_FIELD_HINTS = {
+    "stack_from_id": (
+        "InSARHub builds stacks from an AOI search and computes baselines "
+        "during pair selection. Use relativeOrbit with frame (or --stacks "
+        "PATH:FRAME) to pick a stack, or granule_names for specific scenes."
+    ),
+}
+
+
+def _retired_field_refusal(fields: list[str]) -> str:
+    """Plain-text ValueError message for retired fields set on an AOI search."""
+    parts = [f"{f} is not supported (retired config field). "
+             f"{_RETIRED_FIELD_HINTS.get(f, '')}".rstrip() for f in fields]
+    return (" ".join(parts) + f" Remove {', '.join(fields)} from the config "
+            f"(insarhub_config.json or the overrides you passed) to continue.")
 
 def _parse_scene_filter(scenes) -> set[str] | None:
     """Return a set of scene name strings, or None meaning 'no filter'.
@@ -116,10 +319,27 @@ class ASF_Base_Downloader(BaseDownloader):
     # from asdict(config), so any subclass field that configures post-search
     # behaviour instead of the query itself must be listed here -- otherwise it
     # is forwarded to asf.search() as an unknown kwarg, the call raises, and the
-    # retry loop below burns ~17 minutes of exponential backoff before surfacing
-    # it. Subclasses extend this set rather than overriding search().
+    # retry loop below used to burn ~17 minutes of exponential backoff before
+    # surfacing it. Since the retry loop only retries transient failures
+    # (_is_transient_search_error), that TypeError now fails at once -- but the
+    # field still has to be listed here, or every search with it set fails.
+    # Subclasses extend this set (by union with this one) rather than
+    # overriding search().
+    # Retired fields (ASF_Base_Config._retired_fields, e.g. stack_from_id, which
+    # asf_search never accepted as a search() keyword -- it is a separate
+    # asf_search function) are unioned in from that one declaration. search()
+    # adds the retired fields of the actual config's class when it builds the
+    # query kwargs (a subclass may retire more), and refuses or ignores them
+    # before that, so this base-class union is belt and braces.
     _NON_SEARCH_FIELDS: frozenset = frozenset(
-        {"workdir", "name", "granule_names", "ssl_verify", "max_workers"})
+        {"workdir", "name", "granule_names", "ssl_verify", "max_workers"}
+    ) | ASF_Base_Config._retired_fields
+
+    #: A real granule name for this downloader's product, or None. The GUI shows
+    #: it as the placeholder of the granule-name paste box (served through
+    #: ``/api/workflows``), so it must be a name ``asf.granule_search`` actually
+    #: resolves -- never an invented one. Subclasses set it.
+    granule_example: ClassVar[str | None] = None
 
     #: What the second half of a stack key IS, for user-facing output. Frame-based
     #: datasets key on frameNumber; SLC-BURST has no frameNumber at all and keys on
@@ -173,7 +393,7 @@ Check documentation for how to setup .netrc file.\n""")
         super().__init__(config)
 
         if self.config.dataset is None and self.config.platform is None and not getattr(self.config, 'granule_names', None):
-            raise ValueError(f"{Fore.RED}Dataset or platform must be specified for ASF search (or provide granule_names).")
+            raise ValueError("Dataset or platform must be specified for ASF search (or provide granule_names).")
         
         self.config.intersectsWith = _to_wkt(self.config.intersectsWith)
         
@@ -397,7 +617,7 @@ Check documentation for how to setup .netrc file.\n""")
             ValueError: If no search results are available.
         """
         if not hasattr(self, 'results'):
-             raise ValueError(f"{Fore.RED}No search results found. Please run search() first.")
+             raise ValueError("No search results found. Please run search() first.")
         return self._subset if self._subset is not None else self.results
                 
     def search(self) -> dict:
@@ -410,17 +630,54 @@ Check documentation for how to setup .netrc file.\n""")
         * A ``str`` containing a single name, a comma-separated list of names,
           or a path to a CSV / XLSX / TXT file on disk.
 
+        Retired config fields (the config class's ``_retired_fields``; on
+        ``ASF_Base_Config`` currently ``stack_from_id``) are never sent to ASF,
+        and are handled per path:
+
+        * granule-name search: one warning that the field is retired and
+          ignored, then the search proceeds. ``asf.granule_search`` is an exact
+          lookup of the named scenes, so the field could not have broadened or
+          narrowed anything, and saved configs carrying both fields used to work.
+        * parameter (AOI) search: refused with ``ValueError`` before any query.
+          Dropping the field silently there would turn a "stack around this
+          scene" request into a broader AOI search than the user asked for.
+
+        A parameter search is retried only on transient failures: network
+        errors (connection, timeout), HTTP 5xx and HTTP 408/429, with
+        exponential backoff for up to 10 attempts. Any other HTTP 4xx (or a
+        4xx whose status cannot be determined), deterministic request errors
+        (a malformed URL, scheme, header or body we built) and any non-search
+        error (e.g. ``TypeError`` from an unknown keyword) are raised on the
+        first attempt.
+
         Returns:
             dict: Dictionary of search results grouped by (path, frame) tuples.
 
         Raises:
-            ValueError: If search returns no results.
-            Exception: If search fails after 10 retry attempts.
+            ValueError: If the search returns no results, or a retired field
+                (``stack_from_id``) is set on a parameter (AOI) search.
+            ASFSearchError, requests.exceptions.RequestException: The original
+                exception, once a transient failure (network error, CMR 5xx,
+                HTTP 408/429) still fails after 10 attempts. Any other error,
+                including every other HTTP 4xx, is raised on the first attempt.
         """
         self._subset = None
 
+        retired = getattr(type(self.config), '_retired_fields',
+                          ASF_Base_Config._retired_fields)
+        retired_set = sorted(f for f in retired
+                             if getattr(self.config, f, None) is not None)
+
         granule_names = getattr(self.config, 'granule_names', None)
         if granule_names:
+            if retired_set:
+                fields = ", ".join(retired_set)
+                verb = "are" if len(retired_set) > 1 else "is"
+                print(f"{Fore.YELLOW}Warning: {fields} {verb} retired and ignored "
+                      f"for a granule-name search (granule_names looks up exactly "
+                      f"the scenes named). Remove {fields} from the config "
+                      f"(insarhub_config.json or the overrides you passed)."
+                      f"{Fore.RESET}")
             print(f"{Fore.GREEN}Granule_names provided, Performing search by granule name(s) from {self.config.granule_names}...{Fore.RESET}")
             from insarhub.utils.tool import parse_scene_names_from_file
             raw_inputs = granule_names if isinstance(granule_names, list) else [n.strip() for n in granule_names.split(',') if n.strip()]
@@ -433,9 +690,22 @@ Check documentation for how to setup .netrc file.\n""")
                     names.append(item)
             return self._search_by_name(names)
 
+        # Parameter search: refuse before any query (see the docstring). Plain
+        # text, no colour codes: safe_command passes str(e) to the GUI job
+        # message, where ANSI escapes show up verbatim.
+        if retired_set:
+            raise ValueError(_retired_field_refusal(retired_set))
+
         print(f"Searching for {self.product_label}....")
+        # The one place that decides which config fields never reach
+        # asf.search: the class-level non-search set plus whatever THIS
+        # config's class declares retired. _NON_SEARCH_FIELDS only carries the
+        # base config's retired fields, so a field retired on a config
+        # subclass alone would otherwise be forwarded. Mirrors the CLI's
+        # _search_skip_fields(config_cls).
+        exclude = self._NON_SEARCH_FIELDS | frozenset(retired)
         search_opts = {k: v for k, v in asdict(self.config).items()
-                       if v is not None and k not in self._NON_SEARCH_FIELDS}
+                       if v is not None and k not in exclude}
         if 'end' in search_opts and isinstance(search_opts['end'], str):
             search_opts['end'] = _end_of_day(search_opts['end'])
 
@@ -444,20 +714,30 @@ Check documentation for how to setup .netrc file.\n""")
         if os.environ.get("INSARHUB_DEBUG_SEARCH"):
             print(f"[debug] asf.search opts: {search_opts}")
 
-        for attempt in range(1, 11):
+        # Only transient failures are retried (_is_transient_search_error:
+        # network errors, CMR 5xx, HTTP 408/429); anything else propagates on
+        # the first attempt. time.sleep is looked up on the module at call time
+        # so tests can patch it.
+        for attempt in range(1, _SEARCH_MAX_ATTEMPTS + 1):
             try:
                 self.results = asf.search(**search_opts)
                 break
             except Exception as e:
-                print(f"{Fore.RED}Search failed: {e}")
+                if not _is_transient_search_error(e):
+                    raise
                 if os.environ.get("INSARHUB_DEBUG_SEARCH"):
                     import traceback; traceback.print_exc()
-                if attempt == 10:
+                if attempt == _SEARCH_MAX_ATTEMPTS:
+                    print(f"{Fore.RED}Search failed (attempt {attempt}/{_SEARCH_MAX_ATTEMPTS}): "
+                          f"{e}. Giving up.{Fore.RESET}")
                     raise
-                time.sleep(2 ** attempt)
+                wait = 2 ** attempt
+                print(f"{Fore.RED}Search failed (attempt {attempt}/{_SEARCH_MAX_ATTEMPTS}): "
+                      f"{e}. Retrying in {wait}s{Fore.RESET}")
+                time.sleep(wait)
 
         if not self.results:
-            raise ValueError(f'{Fore.RED}Search does not return any result, please check input parameters or Internet connection')
+            raise ValueError('Search does not return any result, please check input parameters or Internet connection')
         else:
             print(f"{Fore.GREEN} -- A total of {len(self.results)} results found. \n")
 
@@ -706,7 +986,7 @@ Check documentation for how to setup .netrc file.\n""")
         """
         
         if not hasattr(self, 'results'):
-            raise ValueError(f"{Fore.RED}No search results found. Please run search() first.")
+            raise ValueError("No search results found. Please run search() first.")
         
         source = self.active_results
         filtered = defaultdict(list)
@@ -1197,7 +1477,7 @@ Check documentation for how to setup .netrc file.\n""")
         self.download_dir = output_dir
 
         if not hasattr(self, 'results'):
-            raise ValueError(f"{Fore.RED}No search results found. Please run search() first.")
+            raise ValueError("No search results found. Please run search() first.")
 
         if stop_event is None:
             stop_event = threading.Event()

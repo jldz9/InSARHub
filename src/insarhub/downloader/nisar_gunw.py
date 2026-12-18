@@ -16,6 +16,12 @@ class NISAR_GUNW(ASF_Base_Downloader):
     description = "NISAR L2 GUNW (geocoded unwrapped interferograms) via ASF -> MintPy."
     default_config = NISAR_GUNW_Config
     product_label = "GUNWs"
+    # GUI paste-box placeholder (see ASF_Base_Downloader.granule_example).
+    # Real ASF granule over Parowan (track 157, frame 69), confirmed with
+    # asf.granule_search.
+    granule_example = ("NISAR_L2_PR_GUNW_036_157_D_069_037_4000_SH_"
+                       "20261128T022248_20261128T022323_20261210T022249_"
+                       "20261210T022324_P05036_N_F_J_001")
 
     # ASFProduct.stack() needs a baseline-stack reference that NISAR
     # granules do not carry -- it raises "'NoneType' object is not

@@ -38,6 +38,7 @@ import sys
 from pathlib import Path
 
 from insarhub._version import __version__
+from insarhub.config.defaultconfig import ASF_Base_Config
 from insarhub.config.paths import Hyp3Paths, StackPaths
 from insarhub.utils.defaults import SELECT_PAIRS_DEFAULTS as _SP, DOWNLOAD_DEFAULTS as _DL
 from insarhub.utils.local_processor_reload import (
@@ -836,7 +837,39 @@ _MINTPY_ALL_STEPS = [
     'velocity', 'geocode', 'google_earth', 'hdfeos5',
 ]
 
-_SEARCH_SKIP_FIELDS = {"name"}  # handled via CLI flags or internal
+# Retired downloader fields: still dataclass fields so every saved
+# insarhub_config.json that carries them keeps loading, but no longer offered
+# as flags (generated or in --list-options) -- an unknown flag is rejected on
+# the spot instead of starting a search that cannot work. A SAVED value is
+# deliberately NOT stripped on load: it reaches the downloader, whose search()
+# decides per path (ASF_Base_Downloader.search docstring): an AOI/parameter
+# search refuses it with a ValueError naming the replacement, so the user
+# learns their config needs editing instead of silently getting a broader
+# search; a granule-name search prints a warning that it is retired and
+# ignored, then proceeds, since an exact lookup of the named scenes could not
+# have been changed by it.
+#   stack_from_id -- never implemented; asf_search has no such keyword, so it
+#                    raised TypeError after a ~17-minute retry backoff. Use
+#                    relativeOrbit + frame, or --stacks PATH:FRAME.
+# The list itself is declared once, on the config class
+# (ASF_Base_Config._retired_fields); the CLI reads it from whichever config
+# class it is building flags for (_search_skip_fields) instead of restating
+# names here. _RETIRED_DOWNLOADER_FIELDS is kept as a module-level alias of
+# the base-class set (tests and any outside caller import it).
+_RETIRED_DOWNLOADER_FIELDS: frozenset[str] = ASF_Base_Config._retired_fields
+
+# handled via CLI flags or internal, or retired (see above). A frozenset so a
+# caller cannot mutate the shared default by accident (`set | frozenset` is a
+# mutable set).
+_SEARCH_SKIP_FIELDS: frozenset[str] = frozenset({"name"}) | _RETIRED_DOWNLOADER_FIELDS
+
+
+def _search_skip_fields(config_cls) -> frozenset[str]:
+    """Skip set for a downloader config class: the static _SEARCH_SKIP_FIELDS
+    plus whatever that class declares retired. Asking the class (not a name
+    list here) means retiring a field on the config is the only edit needed
+    for it to stop being a flag and to vanish from --list-options."""
+    return _SEARCH_SKIP_FIELDS | frozenset(getattr(config_cls, "_retired_fields", frozenset()))
 
 # Fields handled by static flags or internal state in cmd_processor
 _SUBMIT_SKIP_FIELDS = {
@@ -913,13 +946,13 @@ def _filter_unknown_flags(unknown: list[str]) -> list[str]:
     return [u for u in unknown if not _NEG_NUMBER_RE.match(u)]
 
 
-def _build_config_parser(config_cls, skip_fields: set | None = None) -> argparse.ArgumentParser:
+def _build_config_parser(config_cls, skip_fields: set | frozenset | None = None) -> argparse.ArgumentParser:
     """Build an ArgumentParser populated with flags from a config dataclass."""
     import dataclasses
     import typing
 
     if skip_fields is None:
-        skip_fields = _SEARCH_SKIP_FIELDS
+        skip_fields = _search_skip_fields(config_cls)
 
     p = argparse.ArgumentParser(add_help=False)
     try:
@@ -968,7 +1001,7 @@ def _build_config_parser(config_cls, skip_fields: set | None = None) -> argparse
 
 
 def _apply_config_overrides(overrides: dict, config_cls, extra_args: list[str],
-                            skip_fields: set, label: str) -> None:
+                            skip_fields: set | frozenset, label: str) -> None:
     """Parse extra_args as --flag overrides for config_cls's dataclass fields,
     merging any explicitly-provided values into `overrides` (mutated in place).
 
@@ -1017,7 +1050,7 @@ def _apply_config_overrides(overrides: dict, config_cls, extra_args: list[str],
 
 
 def _print_config_options(config_cls_or_instance, display_label: str | None = None,
-                          skip_fields: set | None = None,
+                          skip_fields: set | frozenset | None = None,
                           value_overrides: dict | None = None):
     """Pretty-print all config fields for --list-options.
 
@@ -1027,15 +1060,15 @@ def _print_config_options(config_cls_or_instance, display_label: str | None = No
     import dataclasses
     import typing
 
-    if skip_fields is None:
-        skip_fields = _SEARCH_SKIP_FIELDS
-
     instance = None
     if dataclasses.is_dataclass(config_cls_or_instance) and not isinstance(config_cls_or_instance, type):
         instance = config_cls_or_instance
         config_cls = type(instance)
     else:
         config_cls = config_cls_or_instance
+
+    if skip_fields is None:
+        skip_fields = _search_skip_fields(config_cls)
 
     try:
         hints = typing.get_type_hints(config_cls)
@@ -1119,13 +1152,194 @@ def _update_mintpy_cfg(cfg_path: Path, overrides: dict) -> None:
 
 def _read_dl_config_from_folder(folder: Path) -> dict:
     """Read downloader config from insarhub_config.json (or legacy formats), else fallback downloader_config.json."""
-    from insarhub.utils.config_io import read_insarhub_config
+    return _read_dl_config_with_source(folder)[0]
+
+
+def _read_dl_config_with_source(folder: Path) -> tuple[dict, Path | None]:
+    """Downloader values saved in *folder*, plus the file they came from."""
+    return _read_role_config_with_source(folder, "downloader", "downloader_config.json")
+
+
+def _read_role_config_with_source(folder: Path, role: str,
+                                  legacy_name: str) -> tuple[dict, Path | None]:
+    """One role's saved config in *folder*, plus the file it came from.
+
+    *role* is the insarhub_config.json section ("downloader" / "processor"),
+    *legacy_name* the pre-insarhub_config.json flat file for that role
+    (downloader_config.json / processor_config.json). Same reading rules as
+    _read_dl_config_from_folder and local_processor_reload's
+    _read_proc_config_from_folder; only the source path is new.
+
+    The caller prints that path ("Loaded saved config from ..."). It used to
+    print <folder>/insarhub_config.json unconditionally, which named a file
+    that does not exist whenever the values actually came from a legacy
+    insarhub_workflow.json or *legacy_name*. ({}, None) when nothing in the
+    folder carries a config for *role*.
+    """
+    from insarhub.utils.config_io import (
+        read_insarhub_config, _CONFIG_FILE, _LEGACY_WORKFLOW_FILE,
+    )
+    folder = Path(folder)
     data = read_insarhub_config(folder)
-    cfg = data.get("downloader", {}).get("config", {})
+    section = data.get(role)
+    cfg = section.get("config", {}) if isinstance(section, dict) else {}
     if cfg:
-        return {k: v for k, v in cfg.items() if k not in _ROLE_CONFIG_STRIP_FIELDS}
-    raw = _read_config_json(folder / "downloader_config.json")
-    return {k: v for k, v in raw.items() if k not in _ROLE_CONFIG_STRIP_FIELDS}
+        # Same precedence as read_insarhub_config: the new file wins, the
+        # legacy workflow file is only read when the new one is absent.
+        src = folder / _CONFIG_FILE
+        if not src.exists():
+            src = folder / _LEGACY_WORKFLOW_FILE
+        return {k: v for k, v in cfg.items() if k not in _ROLE_CONFIG_STRIP_FIELDS}, src
+    legacy = folder / legacy_name
+    raw = _read_config_json(legacy)
+    if raw:
+        return {k: v for k, v in raw.items() if k not in _ROLE_CONFIG_STRIP_FIELDS}, legacy
+    return {}, None
+
+
+def _resolve_saved_role_config(config_arg: str | None, workdir: Path, role: str,
+                               legacy_name: str) -> tuple[dict, Path | None]:
+    """Resolve a ``--config`` value to (saved values for *role*, path).
+
+    Shared by ``insarhub downloader`` (role "downloader", legacy
+    downloader_config.json) and ``insarhub processor ... submit`` (role
+    "processor", legacy processor_config.json); the lookup is the same, only
+    the section and the legacy file name differ.
+
+      None          -> ({}, None): no saved config requested.
+      "__default__" -> bare --config: insarhub_config.json (new format) or
+                       *legacy_name* in workdir, then the first p*_f* subdir
+                       whose insarhub_config.json has a *role* config, then
+                       the first p*_f* subdir whose *legacy_name* has one.
+      PATH          -> the *role* config next to PATH, else PATH itself read
+                       as a raw config JSON.
+
+    The returned path is the file the values were actually read from (which
+    may be a legacy *legacy_name* / insarhub_workflow.json), so the
+    "Loaded/Showing saved config from ..." messages name a file that exists.
+    With nothing found it is <workdir>/insarhub_config.json (bare) or PATH,
+    for the caller's error message only.
+
+    Subfolder fallback: a p*_f* folder counts only if it really holds a
+    *role* config. Its insarhub_config.json used to be read WHOLE as a raw
+    config whenever it had no *role* section (e.g. a stack folder that only a
+    processor ever wrote to, or the {"downloader": {"type": ...}} marker
+    without a config), so the top-level keys "processor", "downloader",
+    "updated_at"... became overrides and the command died with "Invalid
+    override parameters". insarhub_config.json has always been the
+    role-sectioned file, so that raw read never yielded usable values; such a
+    folder is now skipped and the next one in the same order is tried. A raw
+    read of the flat *legacy_name* file is kept as before -- that one IS a
+    flat config.
+
+    When more than one p*_f* stack folder has a config, the choice is
+    unchanged (first in string order, as scripts rely on it) but a warning on
+    stderr names the folder used and the ones passed over: each stack's config
+    carries its own values (relativeOrbit/frame for the downloader), so
+    silently taking the first one ran a stack the user may not have meant.
+
+    Read-only: never creates or rewrites a file. Values are returned as saved
+    (minus role-level keys); retired fields are NOT stripped -- the downloader
+    decides what they mean (see _RETIRED_DOWNLOADER_FIELDS).
+    """
+    if not config_arg:
+        return {}, None
+    if config_arg != "__default__":
+        cfg_path = Path(config_arg).expanduser().resolve()
+        saved_cfg, src = _read_role_config_with_source(cfg_path.parent, role, legacy_name)
+        if saved_cfg:
+            return saved_cfg, src
+        return _read_config_json(cfg_path), cfg_path
+    saved_cfg, src = _read_role_config_with_source(workdir, role, legacy_name)
+    if saved_cfg:
+        return saved_cfg, src
+
+    stacks = _stack_subfolders(workdir)
+    # Pass 1: folders with an insarhub_config.json (a folder's legacy file is
+    # read here too when its insarhub_config.json has no *role* section -- as
+    # before). Pass 2: folders with only the legacy flat file.
+    for d in stacks:
+        if (d / "insarhub_config.json").exists():
+            saved_cfg, src = _read_role_config_with_source(d, role, legacy_name)
+            if saved_cfg:
+                _warn_ambiguous_stack_config(workdir, d, stacks, role, legacy_name)
+                return saved_cfg, src
+    for d in stacks:
+        legacy = d / legacy_name
+        if legacy.exists():
+            saved_cfg, src = _read_role_config_with_source(d, role, legacy_name)
+            if not saved_cfg:
+                saved_cfg, src = _read_config_json(legacy), legacy
+            if saved_cfg:
+                _warn_ambiguous_stack_config(workdir, d, stacks, role, legacy_name)
+                return saved_cfg, src
+    return {}, workdir / "insarhub_config.json"
+
+
+def _resolve_saved_dl_config(config_arg: str | None, workdir: Path) -> tuple[dict, Path | None]:
+    """Resolve the downloader's ``--config`` value to (saved values, path).
+
+    Shared by the search path and ``--list-options`` of ``insarhub
+    downloader`` so both read the same file. They used to resolve it
+    separately, and the ``--list-options`` copy only looked for the legacy
+    downloader_config.json: ``--list-options --config`` (bare) then said "No
+    saved config found. Showing defaults." for a workdir whose
+    insarhub_config.json the search path of the same command loaded fine.
+    Resolution rules: _resolve_saved_role_config.
+    """
+    return _resolve_saved_role_config(config_arg, workdir, "downloader", "downloader_config.json")
+
+
+def _resolve_saved_proc_config(config_arg: str | None, workdir: Path) -> tuple[dict, Path | None]:
+    """Resolve ``insarhub processor ... submit --config`` (Hyp3 and local).
+
+    Both submit paths resolved it inline, always printed
+    <workdir>/insarhub_config.json as the source (even when the values came
+    from a p*_f* subfolder or a legacy processor_config.json) and silently
+    picked the first stack folder. Resolution rules: _resolve_saved_role_config.
+    """
+    return _resolve_saved_role_config(config_arg, workdir, "processor", "processor_config.json")
+
+
+def _stack_subfolders(workdir: Path) -> list[Path]:
+    """p*_f* subfolders of *workdir*, in the string order the fallback uses."""
+    if not workdir.is_dir():
+        return []
+    return [d for d in sorted(workdir.iterdir())
+            if d.is_dir() and _parse_group_key(d.name)]
+
+
+def _has_role_config(folder: Path, role: str, legacy_name: str) -> bool:
+    """True if the subfolder fallback could take *folder* (see
+    _resolve_saved_role_config). A file that exists but cannot be parsed
+    counts: it is a saved config the user may have meant, just broken."""
+    try:
+        if _read_role_config_with_source(folder, role, legacy_name)[0]:
+            return True
+    except ValueError:
+        return True
+    return bool(_read_config_json(folder / legacy_name))
+
+
+def _warn_ambiguous_stack_config(workdir: Path, chosen: Path, stacks: list[Path],
+                                 role: str, legacy_name: str) -> None:
+    """Warn when bare --config fell back to one of several p*_f* stack folders.
+
+    Candidates are the stack folders that actually hold a *role* config,
+    i.e. every folder the fallback could have picked.
+    """
+    others = [d.name for d in stacks
+              if d != chosen and _has_role_config(d, role, legacy_name)]
+    if not others:
+        return
+    what = "including its relativeOrbit/frame" if role == "downloader" else "including its processor settings"
+    print(
+        f"[WARNING] No saved {role} config in {workdir} itself; "
+        f"{len(others) + 1} stack folders have one. Using {chosen.name} (first "
+        f"in name order), {what}. Not used: {', '.join(others)}. To pick a "
+        f"stack, pass -w <stack folder> (e.g. -w {chosen}) or --config <path>.",
+        file=sys.stderr,
+    )
 
 
 def _load_pairs(args, workdir: Path) -> dict | list:
@@ -1257,49 +1471,31 @@ def cmd_downloader(args, extra_args: list[str]):
             print(f"Downloader '{args.downloader_name}' has no config class.")
         else:
             workdir = _resolve_workdir(args.workdir)
-            _cfg = args.config if (args.config and args.config != "__default__") else None
-            if _cfg:
-                cfg_path = Path(_cfg).expanduser().resolve()
-            elif args.config == "__default__":
-                _direct = workdir / "downloader_config.json"
-                cfg_path = _direct if _direct.exists() else _find_subfolder_config(workdir, "downloader_config.json")
+            # Same resolution as the search path below (bare --config reads
+            # <workdir>/insarhub_config.json, legacy downloader_config.json as
+            # fallback), so the listing shows what a search would use.
+            values, cfg_path = _resolve_saved_dl_config(args.config, workdir)
+            if values:
+                print(f"[INFO] Showing saved config from {cfg_path}")
             else:
-                cfg_path = None
-            values = (_read_dl_config_from_folder(cfg_path.parent) or _read_config_json(cfg_path)) if cfg_path else {}
-            if not values:
                 print(f"[INFO] No saved config found. Showing defaults.")
             _print_config_options(config_cls,
                                   display_label=f"{args.downloader_name} downloader",
-                                  skip_fields=_SEARCH_SKIP_FIELDS,
+                                  skip_fields=_search_skip_fields(config_cls),
                                   value_overrides=values if values else None)
         return
 
     # Resolve workdir early so saved config can serve as base defaults
     workdir = _resolve_workdir(args.workdir)
-    _cfg = args.config if (args.config and args.config != "__default__") else None
-    _default_cfg_requested = (args.config == "__default__")
-    if _cfg:
-        cfg_path = Path(_cfg).expanduser().resolve()
-        saved_cfg = _read_dl_config_from_folder(cfg_path.parent) or _read_config_json(cfg_path)
-    elif _default_cfg_requested:
-        # --config with no value: prefer insarhub_config.json (new format), fall back to
-        # downloader_config.json (legacy), check workdir then p*_f* subdirs
-        saved_cfg = _read_dl_config_from_folder(workdir)
-        if not saved_cfg:
-            subdir_cfg = _find_subfolder_config(workdir, "insarhub_config.json") or \
-                         _find_subfolder_config(workdir, "downloader_config.json")
-            if subdir_cfg:
-                saved_cfg = _read_dl_config_from_folder(subdir_cfg.parent) or _read_config_json(subdir_cfg)
-        if not saved_cfg:
-            print(
-                f"[ERROR] --config specified but no insarhub_config.json found in {workdir}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        cfg_path = workdir / "insarhub_config.json"
-    else:
-        cfg_path = None
-        saved_cfg = {}
+    # --config with no value: prefer insarhub_config.json (new format), fall back to
+    # downloader_config.json (legacy), check workdir then p*_f* subdirs
+    saved_cfg, cfg_path = _resolve_saved_dl_config(args.config, workdir)
+    if args.config == "__default__" and not saved_cfg:
+        print(
+            f"[ERROR] --config specified but no saved downloader config found in {workdir} or its p*_f* stack folders",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if saved_cfg:
         print(f"[INFO] Loaded saved config from {cfg_path or workdir}")
 
@@ -1307,7 +1503,7 @@ def cmd_downloader(args, extra_args: list[str]):
     overrides: dict = dict(saved_cfg)
     config_cls = getattr(downloader_cls, "default_config", None)
     _apply_config_overrides(overrides, config_cls, extra_args,
-                            skip_fields=_SEARCH_SKIP_FIELDS, label=args.downloader_name)
+                            skip_fields=_search_skip_fields(config_cls), label=args.downloader_name)
 
     if args.AOI:
         from insarhub.utils.tool import _to_wkt
@@ -1507,16 +1703,19 @@ def cmd_processor(args, extra_args: list[str]):
             print(f"Processor '{processor_name}' has no config class.")
         else:
             workdir = _resolve_workdir(getattr(args, "workdir", None))
-            _cfg = args.config if (args.config and args.config != "__default__") else None
-            if _cfg:
-                cfg_path = Path(_cfg).expanduser().resolve()
-            elif args.config == "__default__":
-                _direct = workdir / "processor_config.json"
-                cfg_path = _direct if _direct.exists() else _find_subfolder_config(workdir, "processor_config.json")
+            # Same resolution as `submit --config` (_resolve_saved_proc_config),
+            # so the listing shows what a submit would use. This copy used to
+            # look only for the legacy processor_config.json (workdir, then the
+            # first p*_f* folder with one): for a workdir holding only a
+            # sectioned insarhub_config.json it showed defaults, and where both
+            # kinds existed it could show a different folder's values than the
+            # submit of the same command loaded. Runtime-only keys submit drops
+            # (_SAVED_CFG_SKIP) are dropped here too.
+            values, cfg_path = _resolve_saved_proc_config(args.config, workdir)
+            values = {k: v for k, v in values.items() if k not in _SAVED_CFG_SKIP}
+            if values:
+                print(f"[INFO] Showing saved config from {cfg_path}")
             else:
-                cfg_path = None
-            values = (_read_proc_config_from_folder(cfg_path.parent) or _read_config_json(cfg_path)) if cfg_path else {}
-            if not values:
                 print(f"[INFO] No saved config found. Showing defaults.")
             _print_config_options(config_cls,
                                   display_label=f"{processor_name} processor",
@@ -1575,30 +1774,16 @@ def _proc_submit(args, extra_args: list[str]):
 
     # Resolve workdir early so saved config can serve as base defaults
     workdir = _resolve_workdir(args.workdir)
-    _cfg = args.config if (args.config and args.config != "__default__") else None
-    _default_cfg_requested = (args.config == "__default__")
-    if _cfg:
-        cfg_path = Path(_cfg).expanduser().resolve()
-        saved_cfg = _read_proc_config_from_folder(cfg_path.parent) or _read_config_json(cfg_path)
-    elif _default_cfg_requested:
-        # --config with no value: prefer insarhub_config.json (new format), fall back to
-        # processor_config.json (legacy), check workdir then p*_f* subdirs
-        saved_cfg = _read_proc_config_from_folder(workdir)
-        if not saved_cfg:
-            subdir_cfg = _find_subfolder_config(workdir, "insarhub_config.json") or \
-                         _find_subfolder_config(workdir, "processor_config.json")
-            if subdir_cfg:
-                saved_cfg = _read_proc_config_from_folder(subdir_cfg.parent) or _read_config_json(subdir_cfg)
-        if not saved_cfg:
-            print(
-                f"[ERROR] --config specified but no insarhub_config.json found in {workdir}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        cfg_path = workdir / "insarhub_config.json"
-    else:
-        cfg_path = None
-        saved_cfg = {}
+    # --config with no value: prefer insarhub_config.json (new format), fall back to
+    # processor_config.json (legacy), check workdir then p*_f* subdirs.
+    # cfg_path is the file actually read (see _resolve_saved_role_config).
+    saved_cfg, cfg_path = _resolve_saved_proc_config(args.config, workdir)
+    if args.config == "__default__" and not saved_cfg:
+        print(
+            f"[ERROR] --config specified but no saved processor config found in {workdir} or its p*_f* stack folders",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if saved_cfg:
         print(f"[INFO] Loaded saved config from {cfg_path or workdir}")
 
@@ -1921,23 +2106,17 @@ def _proc_local_submit(args, extra_args: list[str]):
     _cfg = args.config if (args.config and args.config != "__default__") else None
     _default_cfg_requested = (args.config == "__default__")
     if _cfg:
-        _cfg_path = Path(_cfg).expanduser().resolve()
-        saved_cfg = _read_proc_config_from_folder(_cfg_path.parent) or _read_config_json(_cfg_path)
-        print(f"[INFO] Loaded config from {_cfg}")
+        saved_cfg, _cfg_path = _resolve_saved_proc_config(_cfg, workdir)
+        print(f"[INFO] Loaded config from {_cfg_path}")
     elif _default_cfg_requested:
         # --config with no value: prefer insarhub_config.json (new format), fall back to
         # processor_config.json (legacy), check workdir then p*_f* subdirs
-        saved_cfg = _read_proc_config_from_folder(workdir)
+        saved_cfg, _cfg_path = _resolve_saved_proc_config(args.config, workdir)
         if not saved_cfg:
-            subdir_cfg = _find_subfolder_config(workdir, "insarhub_config.json") or \
-                         _find_subfolder_config(workdir, "processor_config.json")
-            if subdir_cfg:
-                saved_cfg = _read_proc_config_from_folder(subdir_cfg.parent) or _read_config_json(subdir_cfg)
-        if not saved_cfg:
-            print(f"[ERROR] --config specified but no insarhub_config.json found in {workdir}",
-                  file=sys.stderr)
+            print(f"[ERROR] --config specified but no saved processor config found in {workdir} "
+                  f"or its p*_f* stack folders", file=sys.stderr)
             sys.exit(1)
-        print(f"[INFO] Loaded saved config from {workdir / 'insarhub_config.json'}")
+        print(f"[INFO] Loaded saved config from {_cfg_path}")
     else:
         saved_cfg = _read_proc_config_from_folder(workdir)  # silent fallback
 

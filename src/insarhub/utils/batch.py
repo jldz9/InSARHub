@@ -30,9 +30,22 @@ def hyp3_s1_batch_check(
     json_files = batch_path.rglob('*.json')
 
     for file in json_files:
-        job = Processor.create('Hyp3_S1', saved_job_path=file, earthdata_credentials_pool=earthdata_credentials_pool)
-        b = json.loads(file.read_text())
-        print(f"Overview for job {Path(b['out_dir'])}")
+        # Only HyP3 job files: every folder dis_scan submits from also holds
+        # the insarhub_config.json marker Hyp3Base writes, and loading that as
+        # a job file raised "No job found" and aborted the whole check.
+        try:
+            b = json.loads(file.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(b, dict) or "job_ids" not in b:
+            continue
+        # workdir = the job file's folder (dis_scan's per-stack workdir).
+        # Without it workdir defaulted to cwd: insarhub_config.json was
+        # written into wherever the caller ran from, and a saved out_dir
+        # outside cwd was discarded, so downloads went to <cwd>/hyp3.
+        job = Processor.create('Hyp3_S1', saved_job_path=file, workdir=file.parent,
+                               earthdata_credentials_pool=earthdata_credentials_pool)
+        print(f"Overview for job {Path(b.get('out_dir') or file.parent)}")
         if not download :
             batchs = job.refresh()
         if download :
@@ -69,10 +82,21 @@ def dis_scan(
     if results is not None and isinstance(results, dict):
         result_slc = results
     else:
-        slc = Downloader.create(downloader, 
-                                bbox=bbox, 
-                                start=start, 
-                                end=end, 
+        # The downloader configs have no `bbox` field since e17f27c (the AOI is
+        # `intersectsWith`); passing bbox= made Registry.create() raise
+        # "Invalid override parameters" before any search. Convert the bbox
+        # the same way the CLI's --AOI does, so the config holds WKT.
+        # A str (WKT or a spatial-file path, both of which _to_wkt accepts)
+        # goes through as-is: list() on it would split it into characters.
+        # Numbers are cast to float because _to_wkt only accepts builtin
+        # int/float, and a bbox from numpy/geopandas (np.float32, np.int64)
+        # would otherwise be refused with a TypeError.
+        from insarhub.utils.tool import _to_wkt
+        aoi = bbox if isinstance(bbox, str) else [float(x) for x in bbox]
+        slc = Downloader.create(downloader,
+                                intersectsWith=_to_wkt(aoi),
+                                start=start,
+                                end=end,
                                 flightDirection=flightDirection)
         
         result_slc = slc.search()
@@ -94,14 +118,20 @@ def dis_scan(
             continue
         slc_path = output_dir.joinpath(f"quicklook_p{key[0]}f{key[1]}")
         slc_path.mkdir(parents=True, exist_ok=True)
-        
+
+        # The HyP3 configs have no `out_dir` field (the processor root is
+        # `workdir`; products land in Hyp3Paths(workdir).output_dir). Passing
+        # out_dir= made Registry.create() raise "Invalid override parameters"
+        # only AFTER the full ASF search and pair selection had run.
         job =Processor.create(processor,
             pairs=pair,
-            out_dir=slc_path.as_posix(),
+            workdir=slc_path.as_posix(),
             earthdata_credentials_pool=earthdata_credentials_pool)
         job.submit()
-        job.save(slc_path.joinpath(f"quicklook_hyp3_p{key[0]}f{key[1]}.json").as_posix())
-        print(f"Submitted long job for Path{key[0]} Frame{key[1]}, Job file saved under {slc_path.as_posix()+f'/hyp3_long_p{key[0]}f{key[1]}.json'}")
+        # Print the path save() actually wrote; the message used to name a
+        # hyp3_long_*.json file that was never created.
+        job_file = job.save(slc_path.joinpath(f"quicklook_hyp3_p{key[0]}f{key[1]}.json").as_posix())
+        print(f"Submitted quicklook job for Path{key[0]} Frame{key[1]}, job file saved to {job_file}")
         time.sleep(1)
 
 class ERA5Downloader:

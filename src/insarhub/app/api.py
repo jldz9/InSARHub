@@ -13,6 +13,7 @@ Interactive API docs (test without any frontend):
 """
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from insarhub.app.models import JobStatus
 from insarhub.app.routes import auth, settings, search, folders, processor, analyzer, render, quality
 
 app = FastAPI(title="InSARHub API")
+_log = logging.getLogger(__name__)
 
 
 @app.middleware("http")
@@ -90,13 +92,25 @@ async def stop_job(job_id: str):
 
 @app.on_event("startup")
 async def _startup_auth_check():
-    """Silently populate auth cache in the background when the server starts."""
-    from insarhub.app.routes.auth import _build_auth_status
+    """Populate the auth cache in the background when the server starts."""
+    from insarhub.app.routes.auth import refresh_auth_cache
 
     async def _run():
-        state._auth_cache = await asyncio.to_thread(_build_auth_status)
+        # A fire-and-forget task that raises dies unseen: the cache stayed
+        # None and the first /api/auth-status ran every check again. Log it
+        # (type only -- the message could carry a credential).
+        try:
+            await refresh_auth_cache()
+        except Exception as e:
+            _log.warning("Startup credential check failed (%s); /api/auth-status will "
+                         "retry on first request", type(e).__name__)
 
-    asyncio.create_task(_run())
+    # Keep a reference: the loop holds tasks only weakly.
+    _startup_tasks.add(task := asyncio.create_task(_run()))
+    task.add_done_callback(_startup_tasks.discard)
+
+
+_startup_tasks: set = set()
 
 
 # ── Serve React production build (only active after `npm run build`) ─────────

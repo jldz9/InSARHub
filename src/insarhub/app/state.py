@@ -136,6 +136,12 @@ def _safe_config_values(name: str, meta: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _DOWNLOADERS_META: dict[str, Any] = _build_registry_meta(Downloader)
+# Downloader-only hint: a real granule name the GUI shows as the paste-box
+# placeholder (SearchFilters.tsx via App.tsx's downloaderMeta). Read from the
+# class so each downloader supplies its own example instead of the frontend
+# hardcoding one per downloader name; null when the class declares none.
+for _dl_name, _dl_entry in _DOWNLOADERS_META.items():
+    _dl_entry["granule_example"] = getattr(Downloader._registry[_dl_name], "granule_example", None)
 _PROCESSORS_META:  dict[str, Any] = _build_registry_meta(Processor)
 _ANALYZERS_META:   dict[str, Any] = _build_registry_meta(Analyzer)
 

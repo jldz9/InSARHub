@@ -35,6 +35,7 @@ requirements:
     - openpyxl
     - python-multipart
     - hyp3_sdk
+    - requests >=2.27
     - rasterio >=1.4
     - sentineleof
     - numpy <2.0

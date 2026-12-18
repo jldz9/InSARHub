@@ -30,6 +30,8 @@ dependencies:
                   # most platforms and would break the build). Provides the
                   # burst -> SAFE assembly step for the S1_Burst downloader.
     - psutil
+    - requests >=2.27  # direct import (downloader/asf_base.py classifies
+                       # requests.exceptions.JSONDecodeError, added in 2.27)
     - networkx
     - pip
     - pip:

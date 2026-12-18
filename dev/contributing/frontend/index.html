@@ -2044,7 +2044,7 @@ frontend from the same origin and needs no CORS. Without it, the dev server's
 </tr>
 <tr>
 <td><code>SearchFilters.tsx</code></td>
-<td>Advanced filter popover: flight direction, path/frame range, max results, and granule-name file upload (parses <code>.txt</code>/<code>.csv</code>). Exposes <code>Filters</code> type and <code>DEFAULT_FILTERS</code> used by <code>App.tsx</code>.</td>
+<td>Advanced filter popover: flight direction, path/frame range, max results, and granule-name box. Uploaded files (<code>.txt</code>/<code>.csv</code>/<code>.xlsx</code>) are parsed by the backend (<code>POST /api/parse-granule-file</code>), and the pasted text by a client-side parser that must keep the same token rules (<code>parse_scene_names_from_file</code> in <code>utils/tool.py</code>). It shows a "?" format help and a per-downloader example placeholder taken from <code>granule_example</code> in <code>GET /api/workflows</code>. Exposes <code>Filters</code> type and <code>DEFAULT_FILTERS</code> used by <code>App.tsx</code>.</td>
 </tr>
 <tr>
 <td><code>StackSummaryDrawer.tsx</code></td>

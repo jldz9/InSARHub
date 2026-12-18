@@ -953,6 +953,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Settings">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#checking-your-credentials" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking your credentials
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -960,6 +977,17 @@
     <span class="md-ellipsis">
       
         Searching for Scenes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#searching-by-granule-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Searching by Granule Names
       
     </span>
   </a>
@@ -1692,6 +1720,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Settings">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#checking-your-credentials" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking your credentials
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1699,6 +1744,17 @@
     <span class="md-ellipsis">
       
         Searching for Scenes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#searching-by-granule-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Searching by Granule Names
       
     </span>
   </a>
@@ -1787,6 +1843,49 @@ specify the work directory under setting</p>
 <p>Settings panel showing work directory and API configuration.</p>
 </figcaption>
 </figure>
+<h3 id="checking-your-credentials">Checking your credentials</h3>
+<p>The <strong>Auth</strong> tab lists each account InSARHub uses, with a status on the right of its row. Open the tab, or click <strong>Refresh</strong>, to run the checks again. While a check runs the row shows <strong>Checking…</strong>: the NASA Earthdata check takes around 6–10 seconds, and each HyP3 account (the main account and every account in the credit pool) can take longer, so the rows fill in one by one.</p>
+<p>The credit-pool accounts are checked in parallel. The <strong>HyP3 (NASA ASF)</strong> main row is different: it logs in with the same <code>~/.netrc</code> Earthdata entry, so it waits until the Earthdata row has answered and appears later (about 20 seconds on real servers).</p>
+<p>The Earthdata Login row makes a real, read-only login with the username and password from <code>~/.netrc</code>. It does not just look for the entry, and it never creates a token. The statuses are:</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>✓ Connected</td>
+<td>Earthdata Login accepted the credentials</td>
+</tr>
+<tr>
+<td>Service unavailable (amber)</td>
+<td>Earthdata could not be reached or answered with a server error (HTTP 5xx or 429); the credentials were not judged</td>
+</tr>
+<tr>
+<td>Invalid credentials</td>
+<td>Earthdata rejected the username or password in <code>~/.netrc</code></td>
+</tr>
+<tr>
+<td>Not configured</td>
+<td>There is no complete <code>machine urs.earthdata.nasa.gov</code> entry in <code>~/.netrc</code></td>
+</tr>
+<tr>
+<td>Error</td>
+<td>The check failed in some other way</td>
+</tr>
+</tbody>
+</table>
+<p>The <strong>HyP3 (NASA ASF)</strong> row and each <strong>HyP3 Credit Pool</strong> account show a credit count when they work, and otherwise one of <strong>Service unavailable</strong> (amber), <strong>Wrong password</strong>, <strong>Not configured</strong> or <strong>Error</strong>. Only the Earthdata row ever shows <strong>Invalid credentials</strong>. The CDSE and CDS rows only show Connected or Not connected.</p>
+<p>If Earthdata rejects the <code>~/.netrc</code> password, the Earthdata row shows <strong>Invalid credentials</strong> and the HyP3 (NASA ASF) row shows <strong>Wrong password</strong>, with details saying its login was not attempted. HyP3 uses the same Earthdata credentials, so a second login would only fail again.</p>
+<p>A username or password that contains characters HTTP basic auth cannot send (anything outside Latin-1, such as Chinese characters) is reported as such, and no login is tried: the Earthdata row shows <strong>Invalid credentials</strong>, HyP3 rows show <strong>Wrong password</strong>, and the details say why. Change the password to use Latin-1 characters only. Error details never include the password text.</p>
+<p>Hover over a status, or tab to its <strong>?</strong> button and press Enter or click it, to read the reason for it. Press <strong>Esc</strong> to close the box.</p>
+<p><strong>Outage or credentials?</strong> Amber means the service did not answer properly, so nothing is known about your credentials: wait and press <strong>Refresh</strong>. <strong>Invalid credentials</strong> and <strong>Wrong password</strong> mean the service answered and refused the login: fix <code>~/.netrc</code> (or the pool entry). When every HyP3 account reports <strong>Service unavailable</strong> with the same reason, the panel shows one banner above the credit pool:</p>
+<blockquote>
+<p>The login service is unavailable: <em>reason</em>. This is a service-side outage, not a problem with your credentials. Try again later.</p>
+</blockquote>
+<p>A check that gets no answer for 30 seconds is given up on and shown as unavailable, with the detail "No response from ... within 30 s; try again later." The HyP3 main check starts only after Earthdata has answered, so if both services stall the panel can take up to 60 seconds before it finishes. If many checks have timed out in a row, new ones are not started and the detail reads, for example, "The HyP3 login was not started: 64 earlier account checks are still waiting for an answer; try again later, or restart the GUI server if this persists." In that case restart <code>insarhub-app</code>.</p>
 <hr>
 <h2 id="searching-for-scenes">Searching for Scenes</h2>
 <ol>
@@ -1814,6 +1913,24 @@ specify the work directory under setting</p>
 <p>Search result footprints displayed on the map. Click a footprint to view scene details.</p>
 </figcaption>
 </figure>
+<hr>
+<h2 id="searching-by-granule-names">Searching by Granule Names</h2>
+<p>To fetch specific scenes instead of searching an area, click <strong>Filters</strong> in the top bar and use <strong>Granule Names</strong> (marked "overrides date/spatial search"). While names are loaded, the AOI and date range are ignored.</p>
+<p>There are two ways to enter names:</p>
+<ul>
+<li>Click <strong>↑ Upload File</strong> and choose a <code>.csv</code>, <code>.xlsx</code> or <code>.txt</code> file. The names it holds are listed in the box below.</li>
+<li>Type or paste names into the box, one per line or separated by commas or spaces. The placeholder is an example scene name for the selected downloader (for example, a Sentinel-1 SLC scene name when <code>S1_SLC</code> is selected), so you can see the shape of name that downloader expects.</li>
+</ul>
+<p>Hover over the <strong>?</strong> beside the file type list, tab to it, or click it to see the accepted formats. Press <strong>Esc</strong> to close it. An upload is always read by the server, not in the browser, so a file gets the same result here as with the CLI. The rules are:</p>
+<ul>
+<li>Text, and every CSV or Excel cell, is split on whitespace and commas, so names can be on separate lines, separated by spaces, or comma-separated.</li>
+<li>Surrounding quotes are stripped.</li>
+<li>A token that starts with <code>#</code> is skipped.</li>
+<li>One extension such as <code>.zip</code>, <code>.SAFE</code> or <code>.h5</code> is stripped from each name.</li>
+<li>Only name-like tokens are kept: at least 20 characters of letters, digits, <code>_</code> and <code>-</code>.</li>
+<li>Duplicates are removed.</li>
+</ul>
+<p>If a file has no valid names, the panel shows the server's reason ("No valid scene names found"). A count of loaded scenes appears under the box, and <strong>Clear</strong> empties it.</p>
 <hr>
 <h2 id="downloading">Downloading</h2>
 <p>After adding job into the work directory, click <code>Jobs</code> on the top panel, a job folder should present with the downloader tag. Click the tag will lead you to download options.</p>

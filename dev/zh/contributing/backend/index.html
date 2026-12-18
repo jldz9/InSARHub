@@ -2325,6 +2325,13 @@
 </span><span id="__span-11-18"><a id="__codelineno-11-18" name="__codelineno-11-18" href="#__codelineno-11-18"></a>        <span class="o">...</span>
 </span></code></pre></div>
 <p><code>search()</code> 调用后，<code>self.active_results</code> 持有 ASF 搜索结果列表，<code>self.config.workdir</code> 为已解析的工作目录。</p>
+<p>扩展它时有三点值得注意：</p>
+<ul>
+<li><strong><code>granule_example</code></strong> — 将此类属性设置为您的产品对应的真实 ASF 场景名称（即 <code>asf.granule_search</code> 能够解析的名称）。GUI 会将其显示为场景名称粘贴框的占位符，通过 <code>/api/workflows</code> 提供。若保留为 <code>None</code>，GUI 会回退到中性的占位符。</li>
+<li><strong>非搜索配置字段</strong> — 用于调整搜索之后的行为、而非查询本身的配置字段，必须列入 <code>_NON_SEARCH_FIELDS</code>（通过并集方式扩展），否则 <code>search()</code> 会将其作为未知关键字转发给 <code>asf.search()</code>，导致每次搜索都失败。</li>
+<li><strong>弃用字段</strong> — 将其名称加入配置类的 <code>_retired_fields</code>，并保留该数据类字段，使旧的 <code>insarhub_config.json</code> 文件仍可加载，同时将其从 <code>_ui_fields</code> 中移除。CLI 不再为其生成标志，<code>--list-options</code> 和 GUI 会隐藏它，<code>search()</code> 在 AOI 搜索时会拒绝它，在按场景名称搜索时则发出警告并忽略它（与 <code>stack_from_id</code> 的处理方式相同）。</li>
+</ul>
+<p><code>search()</code> 只会重试那些可能自行恢复的失败；规则请参阅下载器参考中的<a href="../../advanced/downloader/#search-retries">搜索</a>。因此，新出现的确定性失败会在第一次尝试时就暴露出来，而不是约 17 分钟之后。</p>
 </div>
 </div>
 </div>

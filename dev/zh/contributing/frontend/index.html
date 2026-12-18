@@ -2045,7 +2045,7 @@
 </tr>
 <tr>
 <td><code>SearchFilters.tsx</code></td>
-<td>高级过滤弹出面板：飞行方向、路径/帧范围、最大结果数、场景名称文件上传（解析 <code>.txt</code>/<code>.csv</code>）。导出 <code>Filters</code> 类型和 <code>DEFAULT_FILTERS</code> 供 <code>App.tsx</code> 使用。</td>
+<td>高级过滤弹出面板：飞行方向、路径/帧范围、最大结果数、场景名称框。上传的文件（<code>.txt</code>/<code>.csv</code>/<code>.xlsx</code>）由后端解析（<code>POST /api/parse-granule-file</code>），粘贴的文本则由客户端解析器处理，该解析器必须保持相同的令牌规则（<code>utils/tool.py</code> 中的 <code>parse_scene_names_from_file</code>）。它会显示“?”格式帮助，以及取自 <code>GET /api/workflows</code> 中 <code>granule_example</code> 的各下载器示例占位符。导出 <code>Filters</code> 类型和 <code>DEFAULT_FILTERS</code> 供 <code>App.tsx</code> 使用。</td>
 </tr>
 <tr>
 <td><code>StackSummaryDrawer.tsx</code></td>

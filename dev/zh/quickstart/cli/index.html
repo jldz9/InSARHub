@@ -1783,7 +1783,7 @@
     click E "../../advanced/cli_reference/#utils" "insarhub utils"</code></pre>
 </div>
 
-<p>每次运行都是相同的四个阶段 —— <strong>搜索与选择 → 处理 → 分析 → 后处理</strong> —— 区别仅在于由哪个处理器/分析器后端来完成工作。每个命令都会向工作目录写入一个 <code>insarhub_config.json</code>，并在后续运行时自动加载它，因此首次调用之后只需传入发生变化的参数。</p>
+<p>每次运行都是相同的四个阶段 —— <strong>搜索与选择 → 处理 → 分析 → 后处理</strong> —— 区别仅在于由哪个处理器/分析器后端来完成工作。每个命令都会向工作目录写入一个 <code>insarhub_config.json</code>。在后续运行时，为 <code>insarhub downloader</code> 或 <code>insarhub processor submit</code> 加上 <code>--config</code> 即可重新加载它，因此只需传入发生变化的参数（参见<a href="../../advanced/cli_reference/#loading-a-saved-config">加载已保存的配置</a>）。</p>
 <h2 id="hyp3"><abbr title="Hybrid Pluggable Processing Pipeline">HyP3</abbr></h2>
 <p>云端处理 —— 无需本地工具；干涉图由 <abbr title="Alaska Satellite Facility">ASF</abbr> <abbr title="Hybrid Pluggable Processing Pipeline">HyP3</abbr> 生成。</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="c1"># 1. 搜索并选择配对</span>

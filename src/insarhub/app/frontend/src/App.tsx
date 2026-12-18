@@ -234,12 +234,10 @@ export default function App() {
   const [rasterPixelVal,  setRasterPixelVal]  = useState<number | null>(null)
   const [downloaderType,    setDownloaderType]    = useState('S1_SLC')
   const [downloaderOptions, setDownloaderOptions] = useState<string[]>(['S1_SLC'])
-  // Full downloader metadata, so capability flags (supports_orbit, ...) drive
-  // the UI instead of hardcoded downloader names. Nothing on the map side reads
-  // it any more -- orbit download moved to the job folder along with scene
-  // download -- but it is still fetched so a new capability flag has a place to
-  // land without re-plumbing the request.
-  const [, setDownloaderMeta] = useState<Record<string, any>>({})
+  // Full downloader metadata, so capability flags (supports_orbit, ...) and
+  // per-downloader hints (granule_example) drive the UI instead of hardcoded
+  // downloader names. The search-filter panel reads granule_example from it.
+  const [downloaderMeta, setDownloaderMeta] = useState<Record<string, any>>({})
   const [tsData,            setTsData]            = useState<TsData | null>(null)
   const [tsClickPoint,      setTsClickPoint]      = useState<[number, number] | null>(null)
   const [mapClickSignal,    setMapClickSignal]    = useState(0)
@@ -674,6 +672,7 @@ export default function App() {
           filters={filters}
           theme={theme}
           downloaderType={downloaderType}
+          granuleExample={downloaderMeta[downloaderType]?.granule_example ?? null}
           onClose={() => setFiltersOpen(false)}
           onApply={setFilters}
         />

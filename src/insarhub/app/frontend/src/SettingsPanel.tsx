@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useId } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Theme } from './theme'
 import { API } from './api'
@@ -44,15 +44,25 @@ interface ServerSettings {
   analyzer_configs:     Record<string, Record<string, any>>
 }
 
+// Failure reasons from /api/auth-status (see routes/auth.py). All optional:
+// an older backend sends none of them and the panel falls back to the plain
+// connected / not-connected display.
+type AccountErrorKind = 'invalid_credentials' | 'service_unavailable' | 'no_credentials' | 'unknown'
+type EarthdataStatus  = 'ok' | AccountErrorKind
+
 interface PoolAccount {
   username:           string
   credits_remaining?: number
   credits_per_month?: number
   error?:             string
+  error_kind?:        AccountErrorKind | null
+  error_detail?:      string | null
 }
 
 interface AuthStatus {
   earthdata_connected?: boolean
+  earthdata_status?:    EarthdataStatus
+  earthdata_detail?:    string
   cdse_connected?:      boolean
   cds_connected?:       boolean
   credit_pool_exists?:  boolean
@@ -77,6 +87,104 @@ interface Props {
 type Tab = 'general' | 'auth' | 'downloader'
 
 
+
+type StatusTone = 'ok' | 'warn' | 'bad' | 'muted'
+
+// Status colours. Green/red match the rest of the panel; the theme has no
+// warning token, so amber is derived here with enough contrast for both themes.
+function toneColor(tone: StatusTone, t: Theme): string {
+  switch (tone) {
+    case 'ok':    return '#4caf50'
+    case 'bad':   return '#e53935'
+    case 'warn':  return t.isDark ? '#ffb74d' : '#b26a00'
+    default:      return t.textMuted
+  }
+}
+
+interface StatusInfo { label: string; tone: StatusTone; detail?: string | null }
+
+// Short label for a failed HyP3 account (main or pool). Returns null for a
+// missing/unknown error_kind so callers keep the pre-error_kind behaviour.
+function accountStatus(kind: string | null | undefined, detail: string | null | undefined,
+                       tr: (k: string) => string): StatusInfo | null {
+  switch (kind) {
+    case 'service_unavailable': return { label: tr('settings.earthdataUnavailable'),     tone: 'warn',  detail }
+    case 'invalid_credentials': return { label: tr('settings.wrongPassword'),    tone: 'bad',   detail }
+    case 'no_credentials':      return { label: tr('settings.notConfigured'),    tone: 'muted', detail }
+    case 'unknown':             return { label: tr('settings.statusError'),      tone: 'bad',   detail }
+    default:                    return null
+  }
+}
+
+// Label for the Earthdata Login row. Same rule: null means "use the old check".
+function earthdataStatus(status: string | undefined, detail: string | undefined,
+                         tr: (k: string) => string): StatusInfo | null {
+  switch (status) {
+    case 'ok':                  return { label: tr('settings.connected'),                tone: 'ok',    detail }
+    case 'service_unavailable': return { label: tr('settings.earthdataUnavailable'),     tone: 'warn',  detail }
+    case 'invalid_credentials': return { label: tr('settings.earthdataInvalid'),         tone: 'bad',   detail }
+    case 'no_credentials':      return { label: tr('settings.notConfigured'),            tone: 'muted', detail }
+    case 'unknown':             return { label: tr('settings.statusError'),              tone: 'bad',   detail }
+    default:                    return null
+  }
+}
+
+// A status label with an optional "?" help button whose tooltip holds the
+// backend's readable reason. Same interaction as the granule-file help in
+// SearchFilters: opens on hover / focus / click, closes on leave / blur / Escape
+// (Escape works document-wide while open).
+function StatusTip({ info, theme: t, size = 12, weight = 600 }: {
+  info: StatusInfo; theme: Theme; size?: number; weight?: number
+}) {
+  const { t: tr } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const tipId = useId()
+  const color = toneColor(info.tone, t)
+  // Escape dismisses a hover-opened tooltip too (WCAG 1.4.13).
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open])
+  return (
+    <span style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}>
+      <span style={{ fontSize: size, fontWeight: weight, color }}>{info.label}</span>
+      {info.detail && (<>
+        <button
+          type="button"
+          aria-label={tr('settings.statusDetailsLabel', { status: info.label })}
+          aria-describedby={tipId}
+          aria-expanded={open}
+          onClick={e => { e.stopPropagation(); setOpen(true) }}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          style={{
+            width: 16, height: 16, padding: 0, borderRadius: '50%',
+            background: 'transparent', border: `1px solid ${t.textMuted}`,
+            color: t.textMuted, fontSize: 10, fontWeight: 700, lineHeight: '14px',
+            cursor: 'help', textAlign: 'center', flexShrink: 0,
+          }}
+        >?</button>
+        {/* Always rendered so aria-describedby resolves; hidden while closed. */}
+        {(
+          <div id={tipId} role="tooltip" hidden={!open} style={{
+            display: open ? 'block' : 'none',
+            position: 'absolute', top: 'calc(100% + 6px)', right: -8, zIndex: 10,
+            width: 260, padding: '8px 10px', borderRadius: 4,
+            background: t.isDark ? '#1a1a2e' : '#ffffff',
+            border: `1px solid ${t.border}`, color: t.text,
+            boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
+            fontSize: 11, lineHeight: 1.5, fontWeight: 400, textAlign: 'left',
+            whiteSpace: 'normal', wordBreak: 'break-word',
+          }}>{info.detail}</div>
+        )}
+      </>)}
+    </span>
+  )
+}
 
 export default function SettingsPanel({ theme: t, onClose, downloaderType,
   startDate, endDate, aoiWkt, onDatesChange, onAoiWktChange,
@@ -127,6 +235,7 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
       const msg = JSON.parse(e.data)
       if (msg.type === 'netrc') {
         setAuth(prev => ({ ...prev, earthdata_connected: msg.earthdata_connected,
+          earthdata_status: msg.earthdata_status, earthdata_detail: msg.earthdata_detail,
           cdse_connected: msg.cdse_connected, credit_pool_exists: msg.credit_pool_exists }))
       } else if (msg.type === 'cds') {
         setAuth(prev => ({ ...prev, cds_connected: msg.data.connected }))
@@ -388,13 +497,44 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
     boxSizing: 'border-box', colorScheme: t.isDark ? 'dark' : 'light',
   }
 
+  // Right-hand status of a credential row. undefined = still checking.
+  const renderCredStatus = (key: typeof expandedCred) => {
+    let info: StatusInfo | null | undefined
+    if (key === 'earthdata') {
+      if (auth.earthdata_connected === undefined) info = undefined
+      else info = earthdataStatus(auth.earthdata_status, auth.earthdata_detail, tr)
+        ?? { label: auth.earthdata_connected ? tr('settings.connected') : tr('settings.notConnected'),
+             tone: auth.earthdata_connected ? 'ok' : 'bad' }
+    } else if (key === 'hyp3') {
+      if (hyp3 === undefined) info = undefined
+      else if (!hyp3.error) info = { label: tr('settings.connected'), tone: 'ok' }
+      else info = accountStatus(hyp3.error_kind, hyp3.error_detail, tr)
+        ?? { label: tr('settings.notConnected'), tone: 'bad' }
+    } else {
+      const connected = key === 'cdse' ? auth.cdse_connected : key === 'cds' ? auth.cds_connected : (auth.credit_pool_exists ?? undefined)
+      info = connected === undefined ? undefined
+        : { label: connected ? tr('settings.connected') : tr('settings.notConnected'), tone: connected ? 'ok' : 'bad' }
+    }
+    return info === undefined
+      ? <span style={{ color: t.textMuted, fontSize: 12 }}>{tr('settings.checkingEllipsis')}</span>
+      : <StatusTip info={info!} theme={t} />
+  }
+
+  // One banner when the login service is down for every account: the per-row labels stay,
+  // but the user is told once that it is not a credentials problem. Waits for
+  // the stream to finish so it does not flash while pool results trickle in.
+  const outageDetail = (!authLoading && hyp3?.error_kind === 'service_unavailable' && hyp3.error_detail
+    && creditPool.length > 0
+    && creditPool.every(a => a.error_kind === 'service_unavailable' && a.error_detail === hyp3.error_detail))
+    ? hyp3.error_detail.replace(/[.\s]+$/, '') : null
+
   const credForm = (key: typeof expandedCred, fields: React.ReactNode, onSave: () => void, last = false) => (
     <div style={{ borderBottom: last ? 'none' : `1px solid ${t.divider}` }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                     padding: '9px 14px', cursor: 'pointer' }} onClick={() => openCred(key)}>
         <span style={{ color: t.text, fontSize: 13 }}>{key === 'earthdata' ? 'NASA Earthdata Login' : key === 'cdse' ? 'Copernicus Data Space (CDSE)' : key === 'cds' ? 'Copernicus Climate Data Store (CDS)' : key === 'hyp3' ? 'HyP3 (NASA ASF)' : 'HyP3 Credit Pool'}</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {expandedCred !== key && (() => { const connected = key === 'earthdata' ? auth.earthdata_connected : key === 'cdse' ? auth.cdse_connected : key === 'cds' ? auth.cds_connected : key === 'hyp3' ? (hyp3 === undefined ? undefined : !hyp3?.error) : (auth.credit_pool_exists ?? undefined); return connected === undefined ? <span style={{ color: t.textMuted, fontSize: 12 }}>{tr('settings.checkingEllipsis')}</span> : <span style={{ fontSize: 12, fontWeight: 600, color: connected ? '#4caf50' : '#e53935' }}>{connected ? tr('settings.connected') : tr('settings.notConnected')}</span> })()}
+          {expandedCred !== key && renderCredStatus(key)}
           <span style={{ color: t.textMuted, fontSize: 11 }}>{expandedCred === key ? '▲' : '▼'}</span>
         </div>
       </div>
@@ -500,7 +640,7 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
               </button>
             </div>
             <div style={{ background: t.bg2, borderRadius: 6, border: `1px solid ${t.border}`,
-                          overflow: 'hidden', marginBottom: 16 }}>
+                          marginBottom: 16 }}>
               {credForm('earthdata',
                 <>
                   <input style={inp2} placeholder="Username" value={credUser} onChange={e => setCredUser(e.target.value)} autoComplete="username" />
@@ -538,14 +678,14 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
             <div style={{ color: t.textMuted, fontSize: 11, marginBottom: 16, lineHeight: 1.6 }}>
               {tr('settings.credentialsReadFrom')} <code>~/.netrc</code>.
             </div>
-            {hyp3 && !hyp3.error && (
+            {hyp3 && (!hyp3.error || accountStatus(hyp3.error_kind, null, tr)) && (
               <>
                 <div style={{ color: t.textMuted, fontSize: 10, textTransform: 'uppercase',
                               letterSpacing: '0.06em', marginBottom: 6, fontWeight: 600 }}>
                   {tr('settings.hyp3MainAccount')}
                 </div>
                 <div style={{ background: t.bg2, borderRadius: 6, border: `1px solid ${t.border}`,
-                              overflow: 'hidden', marginBottom: 16 }}>
+                              marginBottom: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between',
                                 padding: '8px 14px', borderBottom: `1px solid ${t.divider}` }}>
                     <span style={{ color: t.textMuted, fontSize: 12 }}>{tr('settings.user')}</span>
@@ -553,9 +693,11 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 14px' }}>
                     <span style={{ color: t.textMuted, fontSize: 12 }}>{tr('settings.creditsRemaining')}</span>
-                    <span style={{ color: t.accent, fontSize: 13, fontWeight: 700 }}>
-                      {hyp3.credits_remaining?.toLocaleString() ?? '—'}
-                    </span>
+                    {hyp3.error
+                      ? <StatusTip info={accountStatus(hyp3.error_kind, hyp3.error_detail, tr)!} theme={t} size={12} />
+                      : <span style={{ color: t.accent, fontSize: 13, fontWeight: 700 }}>
+                          {hyp3.credits_remaining?.toLocaleString() ?? '—'}
+                        </span>}
                   </div>
                 </div>
               </>
@@ -566,8 +708,14 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
                               letterSpacing: '0.06em', marginBottom: 6, fontWeight: 600 }}>
                   {tr('settings.hyp3CreditPool')}
                 </div>
-                <div style={{ background: t.bg2, borderRadius: 6, border: `1px solid ${t.border}`,
-                              overflow: 'hidden' }}>
+                {outageDetail && (
+                  <div role="status" style={{
+                    marginBottom: 8, padding: '8px 12px', borderRadius: 6, fontSize: 12, lineHeight: 1.5,
+                    color: t.text, background: t.isDark ? 'rgba(255,183,77,0.12)' : 'rgba(178,106,0,0.10)',
+                    border: `1px solid ${toneColor('warn', t)}`,
+                  }}>{tr('settings.serviceOutageBanner', { detail: outageDetail })}</div>
+                )}
+                <div style={{ background: t.bg2, borderRadius: 6, border: `1px solid ${t.border}` }}>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr auto',
                                 gap: '0 16px', padding: '6px 14px', borderBottom: `1px solid ${t.divider}` }}>
                     <span style={{ color: t.textMuted, fontSize: 11, fontWeight: 600 }}>{tr('settings.username')}</span>
@@ -581,7 +729,12 @@ export default function SettingsPanel({ theme: t, onClose, downloaderType,
                     }}>
                       <span style={{ color: t.text, fontSize: 12, fontFamily: 'monospace' }}>{acct.username}</span>
                       {acct.error
-                        ? <span style={{ color: '#e53935', fontSize: 11 }}>{tr('scenePanel.error').toLowerCase()}</span>
+                        ? (() => {
+                            const info = accountStatus(acct.error_kind, acct.error_detail, tr)
+                            return info
+                              ? <StatusTip info={info} theme={t} size={11} />
+                              : <span style={{ color: '#e53935', fontSize: 11 }}>{tr('scenePanel.error').toLowerCase()}</span>
+                          })()
                         : <span style={{ color: t.accent, fontSize: 12, fontWeight: 700, textAlign: 'right' }}>
                             {acct.credits_remaining?.toLocaleString() ?? '—'}
                           </span>}

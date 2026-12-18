@@ -62,6 +62,9 @@ interface Props {
   filters:        Filters
   theme:          Theme
   downloaderType: string
+  // Example granule name for the selected downloader (`granule_example` from
+  // GET /api/workflows). Missing/null falls back to a neutral placeholder.
+  granuleExample?: string | null
   onClose:        () => void
   onApply:        (f: Filters) => void
 }
@@ -72,12 +75,30 @@ function rangeArray(start: number, end: number): number[] {
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i)
 }
 
-// Split on whitespace / commas / newlines, strip extensions, keep name-like tokens.
-// Shared by file upload (csv/txt) and the manual-entry textarea below.
+// Parses the paste box only (uploaded files go to /api/parse-granule-file so
+// the backend's parser handles files). This and the backend parser share the
+// same token rules: split on whitespace / commas / newlines, strip surrounding
+// quotes, skip tokens starting with '#', strip one file extension, and keep
+// name-like tokens (>= 20 chars of letters, digits, '_' or '-'). Keep the two
+// in step when either changes.
 function parseNamesText(text: string): string[] {
-  const tokens = text.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
-  const nameRe = /^[A-Za-z0-9][A-Za-z0-9_\-]{19,}$/
+  const tokens = text.split(/[\s,]+/)
+    .map(s => s.trim().replace(/^["']+|["']+$/g, '').trim())
+    .filter(s => s && !s.startsWith('#'))
+  const nameRe = /^[A-Za-z0-9][A-Za-z0-9_-]{19,}$/
   return [...new Set(tokens.map(t => t.includes('.') ? t.replace(/\.[^.]+$/, '') : t).filter(t => nameRe.test(t)))]
+}
+
+// FastAPI `detail` is a string for HTTPException (e.g. the 422 "No valid scene
+// names found") but a list of {msg} objects for request-validation errors.
+function errorDetail(data: unknown, fallback: string): string {
+  const d = (data as { detail?: unknown } | null)?.detail
+  if (typeof d === 'string' && d) return d
+  if (Array.isArray(d)) {
+    const msg = d.map(x => (x as { msg?: string })?.msg).filter(Boolean).join('; ')
+    if (msg) return msg
+  }
+  return fallback
 }
 
 // Renders one downloader-declared filter field, generically, based on `kind`.
@@ -135,12 +156,21 @@ function SchemaFieldInput({ field, rawValues, setFieldValue, label, input }: {
   )
 }
 
-export default function SearchFilters({ open, filters, theme: t, downloaderType, onClose, onApply }: Props) {
+export default function SearchFilters({ open, filters, theme: t, downloaderType, granuleExample, onClose, onApply }: Props) {
   const { t: tr } = useTranslation()
   const [draft, setDraft]           = useState<Filters>(filters)
   const [uploading, setUploading]   = useState(false)
   const [uploadError, setUploadError] = useState('')
   const [manualText, setManualText] = useState('')
+  const [helpOpen, setHelpOpen]   = useState(false)   // file-format help tooltip
+  // Escape dismisses a tooltip opened by hover too, not only a focused button
+  // (WCAG 1.4.13): listen on the document while it is open.
+  useEffect(() => {
+    if (!helpOpen) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setHelpOpen(false) }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [helpOpen])
   const [schema, setSchema]         = useState<SchemaField[]>([])
   // Controlled-input text values for schema-driven fields, keyed by field.name
   // (or `${field.name}_start` / `${field.name}_end` for "range" kind) — kept
@@ -220,22 +250,15 @@ export default function SearchFilters({ open, filters, theme: t, downloaderType,
     setUploading(true)
     setUploadError('')
     try {
-      const suffix = file.name.split('.').pop()?.toLowerCase() ?? ''
-      if (['csv', 'txt'].includes(suffix)) {
-        const text  = await file.text()
-        const names = parseNamesText(text)
-        setDraft(d => ({ ...d, granuleNames: names, granuleFileName: file.name }))
-        setManualText(names.join('\n'))
-      } else {
-        // Send to backend for XLSX or other formats
-        const form = new FormData()
-        form.append('file', file)
-        const res = await fetch(`${API}/api/parse-granule-file`, { method: 'POST', body: form })
-        const data = await res.json()
-        if (!res.ok) { setUploadError(data.detail ?? 'Parse error'); return }
-        setDraft(d => ({ ...d, granuleNames: data.names, granuleFileName: file.name }))
-        setManualText((data.names as string[]).join('\n'))
-      }
+      // Every format (csv, txt, xlsx, xls, other) is parsed by the backend, so
+      // one set of rules applies to uploads (quoted CSV cells, '#' entries, ...).
+      const form = new FormData()
+      form.append('file', file)
+      const res = await fetch(`${API}/api/parse-granule-file`, { method: 'POST', body: form })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) { setUploadError(errorDetail(data, `${res.status} ${res.statusText}`)); return }
+      setDraft(d => ({ ...d, granuleNames: data.names, granuleFileName: file.name }))
+      setManualText((data.names as string[]).join('\n'))
     } catch (err) {
       setUploadError(String(err))
     } finally {
@@ -359,6 +382,37 @@ export default function SearchFilters({ open, filters, theme: t, downloaderType,
               {uploading ? tr('searchFilters.parsing') : tr('searchFilters.uploadFile')}
             </button>
             <span style={{ fontSize: 11, color: t.textMuted }}>CSV, XLSX, TXT</span>
+            <span style={{ position: 'relative', display: 'inline-flex' }}
+              onMouseEnter={() => setHelpOpen(true)}
+              onMouseLeave={() => setHelpOpen(false)}>
+              <button
+                type="button"
+                aria-label={tr('searchFilters.fileFormatHelpLabel')}
+                aria-describedby="granule-file-help"
+                aria-expanded={helpOpen}
+                onClick={() => setHelpOpen(true)}
+                onFocus={() => setHelpOpen(true)}
+                onBlur={() => setHelpOpen(false)}
+                style={{
+                  width: 16, height: 16, padding: 0, borderRadius: '50%',
+                  background: 'transparent', border: `1px solid ${t.textMuted}`,
+                  color: t.textMuted, fontSize: 10, fontWeight: 700, lineHeight: '14px',
+                  cursor: 'help', textAlign: 'center',
+                }}
+              >?</button>
+              {/* Always rendered so aria-describedby resolves; hidden while closed. */}
+              {(
+                <div id="granule-file-help" role="tooltip" hidden={!helpOpen} style={{
+                  display: helpOpen ? 'block' : 'none',
+                  position: 'absolute', top: 'calc(100% + 6px)', left: -8, zIndex: 10,
+                  width: 260, padding: '8px 10px', borderRadius: 4,
+                  background: t.isDark ? '#1a1a2e' : '#ffffff',
+                  border: `1px solid ${t.border}`, color: t.text,
+                  boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
+                  fontSize: 11, lineHeight: 1.5, fontWeight: 400, whiteSpace: 'pre-line',
+                }}>{tr('searchFilters.fileFormatHelp')}</div>
+              )}
+            </span>
             {draft.granuleNames.length > 0 && (
               <button
                 onClick={() => { setDraft(d => ({ ...d, granuleNames: [], granuleFileName: '' })); setManualText('') }}
@@ -377,7 +431,7 @@ export default function SearchFilters({ open, filters, theme: t, downloaderType,
           <label style={label}>{tr('searchFilters.typeOrPasteNames')}</label>
           <textarea
             style={{ ...input, minHeight: 70, resize: 'vertical', fontFamily: 'monospace', lineHeight: 1.4 }}
-            placeholder="S1C_IW_SLC__1SDV_20250626T010032_20250626T010100_002947_00604C_2350"
+            placeholder={granuleExample || tr('searchFilters.granuleExampleFallback')}
             value={manualText}
             onChange={e => handleManualNamesChange(e.target.value)}
           />
